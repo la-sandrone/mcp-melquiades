@@ -63,7 +63,6 @@ mariadb:
 search:
   bge_endpoints:
     - "http://localhost:9006"
-    - "http://localhost:9005"
   # ★ 必须带 remote: 前缀 —— 见上方"端口语义"。无前缀时回退到 9005 会切成本地权重。
   #   实测：9006 上「无前缀」与「remote:」产出的向量**逐位相同**（max|Δ|=0），
   #   故加前缀**不影响库内已有 1000+ 条向量**，可直接改。

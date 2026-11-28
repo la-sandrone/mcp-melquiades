@@ -223,9 +223,10 @@ class HarvestConfig:
 class SearchConfig:
     """检索栈（多路 + 兜底链）。"""
 
-    # 嵌入端点**按序尝试**（实测 2026-09-22：:9005 本地优先端点超时、:9006 可用）
+    # 嵌入端点**按序尝试**。2026-11-20 起 **只保留 9006**：
+    #   9005（本地优先）已随 WSL 侧 server_bge.py 下线，Windows 侧换成只做远程转发的网关，
+    #   留着它只会在 9006 抖动时白等一次超时，并可能被误读成"回退成功"。
     bge_endpoints: tuple = (
-        "http://localhost:9005",
         "http://localhost:9006",
     )
     # ★ 必须带 `remote:` 前缀。端口语义（读 server_bge.py 得到）：

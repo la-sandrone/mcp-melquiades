@@ -20,6 +20,14 @@ from melquiades.config import SearchConfig
 logger = logging.getLogger(__name__)
 
 
+class RerankModelError(ValueError):
+    """重排模型配置不可满足（要 local: 或没写前缀，而本地端已下线）。
+
+    继承 ValueError：历史上这类配置错误就是 ValueError，调用方若有
+    except ValueError 仍然能接住，不破坏既有处理。
+    """
+
+
 @dataclass
 class RerankOutcome:
     """一次重排的结果。**失败与"没排"必须可区分**（铁律：显式降级）。"""
@@ -73,8 +81,20 @@ class Reranker:
         """
         if not docs:
             return RerankOutcome(order=[], scores=[], ok=True)
+        model = self._cfg.rerank_model
+        # 本地重排端已于 2026-11-20 下线（9005 停服）。要 local: 或没写前缀，一律当场报错：
+        # 静默换后端会让排序分数来自另一套权重，而调用方看不出差别。
+        if model.startswith("local:"):
+            raise RerankModelError(
+                f"重排模型 {model!r} 要求 local: 后端，但本地重排端已于 2026-11-20 下线。"
+                "请把 search.rerank_model 改为 'remote:<模型名>'。"
+            )
+        if not model.startswith("remote:"):
+            raise RerankModelError(
+                f"重排模型名缺少 'remote:' 前缀: {model!r}。本地端下线后无前缀不再有默认后端。"
+            )
         payload = {
-            "model": self._cfg.rerank_model,
+            "model": model,
             "query": query,
             "documents": docs,
             "top_n": len(docs),

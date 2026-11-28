@@ -176,6 +176,15 @@ class FindResult:
         return " | ".join(parts)
 
 
+class EmbeddingUnavailable(RuntimeError):
+    """嵌入后端不可用（配置层面不可满足），不是网络抖动。
+
+    与"端点全败返回 None"区分：None 是运行期故障（调用方降级），
+    本异常是**配置与实际部署不一致**（例如要 local: 但本地端已下线）——
+    这种情况必须当场报错，不能降级成"搜不到"。
+    """
+
+
 class FulltextPathError(RuntimeError):
     """全文路失败 —— **不要吞掉**：失败与「无命中」是两件事，必须上浮给调用方。"""
 
@@ -207,7 +216,23 @@ class Retriever:
         """
         if not text.strip():
             return None
-        payload = {"input": text, "model": self._cfg.search.bge_model}
+        model = self._cfg.search.bge_model
+        # ★ 本地嵌入端已于 2026-11-20 下线（Windows 侧改为只做远程转发的网关）。
+        #   两种情况都当场报错，绝不静默回退：
+        #     · local: 前缀 → 后端不存在；
+        #     · 无前缀     → 没有"默认后端"可猜，猜错会换向量（max|Δ|=1.6e-3）
+        if model.startswith("local:"):
+            raise EmbeddingUnavailable(
+                f"嵌入模型 {model!r} 要求 local: 后端，但本地嵌入端已于 2026-11-20 下线"
+                "（9005 停服，Windows 侧只做远程转发）。"
+                "请把 search.bge_model 改为 'remote:<模型名>'。"
+            )
+        if not model.startswith("remote:"):
+            raise EmbeddingUnavailable(
+                f"嵌入模型名缺少 'remote:' 前缀: {model!r}。"
+                "本地端下线后无前缀不再有默认后端——拒绝静默猜测。"
+            )
+        payload = {"input": text, "model": model}
         bases = list(self._cfg.search.bge_endpoints)
         # 成功过的端点优先 —— 避免每轮都在不可用端点上白等超时
         if self._endpoint_in_use and self._endpoint_in_use in bases:
@@ -227,7 +252,7 @@ class Retriever:
                     tried.append(f"{base}:empty")
             except Exception as exc:
                 tried.append(f"{base}:{type(exc).__name__}")
-        logger.warning("embed failed on all endpoints: %s", ", ".join(tried))
+        logger.error("embed failed on all endpoints: %s", ", ".join(tried))
         return None
 
     # ── 主入口 ──
