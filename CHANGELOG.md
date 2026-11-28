@@ -5,6 +5,215 @@
 
 ---
 
+## 2026-11-28 — 原话/引文路（`scan_quote`）+ 检索域改用 `in_session` / `my_session`
+
+### 起因
+
+用户让「倒序在 session-9ec27135 里搜这句话，读读附近的讨论」。四个查询全落空：
+
+| # | 动作 | 返回 | 真实情况 |
+|---|---|---|---|
+| ① | `archive_grep(session=…, query=整句)` | 未命中 + 提示「先换词族」 | 目标**不在它的检索域里** |
+| ② | 照提示换词族 ×3 | 3 / 6 / 6 条 | 全是别处的同词异义内容 |
+| ③ | 读 `session_projcache/sessions/*.json` | 0.5 MB，0 命中 | **诱饵**：它不是会话日志 |
+| ④ | `zstd -dc … | grep` | 一次命中 seq 4283 | 正解 |
+
+真相：引文在**未压缩的尾部**（seq 4278 / 4282 / 4283），而该会话只有 1 段压缩档案
+（id=932，遮蔽 548 条，seq 1323..3831）⇒ **覆盖率 548/4708 = 11.6%**。
+
+### 五条机制（都给得出数字）
+
+1. **覆盖率不披露**：消息写「1 段并集 548 条」，读起来像「整场 548 条 / 都搜了」。
+   数字对、含义错 —— 于是「0 命中」被读成「词不对」。
+2. **引文与排序路不匹配**：整句切 14 个 unigram/bigram ⇒ NL 全文命中 **27,158 条**
+   （占库 9.2%）⇒ 目标 **第 221 名**；每路只取 `limit`=5 ⇒ 永远进不了候选池。
+   做过的对照：排除本会话后仍第 203 名；`in_context=demote` 只在**池内**重排，救不了池外。
+3. **逐字子串也会 0 命中**：原文「说是原神剧情**，对，**说是拉美革命历史**，更对**」，
+   而查询丢了两个逗号 ⇒ 不做标点归一就没有精确通道。
+4. **参数同名反义**：`archive_grep(session=)` 指「搜哪一场」，
+   `search_OMNIA(session=)` 指「我是谁」。用户话术「在 session-X 里搜」必然踩错。
+   实测代价：把目标会话传成 `session=` ⇒ 它的命中被标「已在你上文里」并**后置**。
+5. **诱饵文件**：`storages/session_projcache/sessions/session-<uuid>.json` 名字几乎等于
+   「会话文件」，却不含 message 正文。
+
+### 改了什么
+
+- **新增 `melquiades/quote.py` + 工具 `scan_quote`**：字符级扫描，不经分词、不经排序、
+  不查库。做法是把**查询**编译成「字间允许标点」的正则（`[\W_]*` 连接各字），
+  而不是把原文归一 —— 后者要重写 1.7 GB 文本。
+  实测：全库 255 文件 / 610,155 行 / **1,744.9 MB 原文 / 5.2 秒**；指定会话 **57 ms**。
+  同一查询命中 3 场会话，目标 seq 4278/4282/4283 全在。
+- **`search_OMNIA`：删 `session`，改双参数 `in_session` / `my_session`**（用户拍板「真删，
+  不留墓碑」）。`in_session` = 要找哪一场（只在 messages 源生效），`my_session` = 我是谁
+  （只喂「在窗口」判定）。
+  - 侧表路（`dsh_message_fts` 没有 session_id）带会话限定时必须 **JOIN 主表**：
+    「先取 top-k 再过滤」等于把限定变成掷骰子。实测限定到该场后目标 **第 1~2 名**
+    （全库时第 221 名）。
+  - 会话 id 支持**前缀**（`9ec27135`）：库里是 44 字符，精确匹配会把前缀变成假否定。
+    同一修法也补到 `_shadowed_seqs()`（原先前缀 ⇒ 空遮蔽集 ⇒ 整场被判「在窗口内」）。
+  - 新增 `session_staleness_note()`：`my_session` 指向的会话最后一条消息早于 90 分钟 ⇒
+    在结果前**明说**「这多半不是你自己，请改传 in_session」。判断不出就不出声。
+- **`archive_grep` 未命中必带覆盖率诊断**：「共 N 条事件 / 档案覆盖 M 条（x%）/ 实际 seq 跨度 /
+  其余 K 条在域外」，并把「换词族」降为**最后**一条提示。
+- **`harvest/runner.py`**：抽出模块级 `discover_session_logs()`，收割器与 `scan_quote` 共用
+  同一份枚举（含代数选择规则）。抄第二份 = 两份真相，症状是「某条路永远找不到新会话」。
+
+### 测试
+
+- `tests/test_quote.py`（14 条）：标点归一、变音字母不许被当间隙、最短长度必须**报错**、
+  跨标点命中、不许跨内容字命中、多帧日志读全文、按场限流。
+- `tests/test_in_context.py`（14 条）：参数名契约（**没有** `session`）、`my_session` 只标
+  自己那一场、`in_session` 只在 messages 生效、前缀归一、带限定必须 JOIN、staleness 判据。
+  此前这条口径**零测试覆盖**（包括它上线那次）。
+
+### 重启后实测发现的三处问题（同日补丁）
+
+工具上线后按真实案例复跑，暴露出三个「只在默认参数下才出现」的毛病：
+
+1. **本场把名额吃满（收集层没限流）**。`per_session` 原本只作用于显示，而 `limit`
+   在**收集阶段**就截断了 —— 全库搜 12 条，12 条全来自当前这场（它包含刚才 debug
+   写下的引文），目标会话 9ec27135 一条都没显示。
+   ⇒ `per_session` 下沉到收集层（`scan_logs(per_source=…)`），每场最多收 N 条；
+   `scan_quote` 加 `my_session`，把本场**排最后**并标「（本场）」。
+   实测同一次全库扫描：从「1 场 12 条」变成「3 场 6 条」，目标场排第 2。
+2. **`in_session` + `limit=5` 仍取不到**。域小了但融合排名没变：整句查询在目标场内
+   排第 7~8 名，而每路只取 `limit` 条。⇒ 限定到一场时给每路取数下限
+   `IN_SESSION_FETCH_FLOOR = 20`（域小，多取几乎不花钱）。
+3. **旧参数 `session=` 被客户端静默丢弃**。实测 `search_OMNIA(session=…)` 既不报错
+   也不生效 —— 于是「以为限定了一场，其实搜了全库」，结果看起来完全正常。
+   ⇒ 保留同名参数作为**防呆线**：传了就立刻 ERROR 并指路。这不是兼容别名，
+   它永远不会静默做旧的事。
+
+顺带：片段改为从**事件正文**取（`event_full_text`），不再从 jsonl 原始行截
+—— 原先命中点周围常是未转义的结构噪声，读起来还要自己做减法。
+
+**第二轮验证（同一晚，用户重启后）又抓到两条「限定只覆盖了一部分」：**
+
+4. **向量路漏了侧表分支**。messages 的向量列已搬到窄表 `dsh_message_vec`，
+   而限定只加在主表那一支 ⇒ 其余路都限定住了，只有向量路还在搜全库。
+   症状比空手更坏：结果「看起来有点相关」，但全来自别的会话。
+   ⇒ 侧表分支同样 JOIN 主表。测试：`test_vec_side_table_with_in_session_joins_main_table`。
+5. **压缩摘要没被限定**。`in_session` 原本只作用 messages，于是 top-5 被**别的会话的**
+   压缩摘要顶上。而 `dsh_compaction.dsh_session` 本来就是会话维度（裸 uuid，36 字符，
+   与 `messages.session_id` 的 44 字符带前缀不同）⇒ 两个源各写各的条件。
+   `draftpad` **刻意不限定**（跨会话知识账本，按会话过滤会把你早就写过的那条筛掉），
+   并在返回的 note 里写明「本次限定到哪些源」。
+
+修完实测：`search_OMNIA(query=整句, in_session="9ec27135")`（**默认 limit=5**）的
+前两名就是 seq 4283 / 4282 —— 正是本次事故里「怎么都捞不到」的那两条。
+
+### 案例全文与复算入口
+
+> `用户笔记/检索/2026-11-28-引文查询-覆盖率与限定漂移.md`
+
+- 复算脚本：`tools/replay/probe_quote_recall.py`（只读，一次算完四个数：
+  档案覆盖率 / 整句的候选规模与目标名次 / 限定后的名次 / 扫描命中与耗时）。
+- 实测（2026-11-28 22:37）：覆盖率 548/4709 = 11.6%、候选 27,307、目标第 280 名、
+  限定后第 7 名、扫描单场 60 ms / 全库 5,369 ms。
+
+### reasoning 算不算「原文」—— **已拍板：不算（A）**
+
+`event_full_text` 只收 `text` 键，不收 `reasoning` 键。后果：只在推理里出现过的内容，
+`archive_grep` / `archive_fetch` 都够不到（本次案例的 seq 4283 正是如此）。
+
+**用户裁定（2026-11-28）：保持现状 —— 原文 = 正文；reasoning 只在扫描路径可见。**
+理由（三个选项里选了最保守那个）：并进去等于改「原文」的定义，`archive_fetch` 的
+输出会成倍变长，而推理不是档案要陈列的东西。
+
+落地方式：
+
+- `event_full_text(ev, include_reasoning=False)` —— **开关默认关闭**，口径不漂移；
+  `tests/test_extract_contract.py::test_event_full_text_reasoning_is_opt_in` 钉住它。
+- **只有 `scan_quote` 取片段时传 True**（扫描/展示用途）。于是「只出现在推理里的引文」
+  在 `scan_quote` 里展示为干净正文，在 `archive_fetch` 里仍然够不到 —— 这是有意的分工。
+
+**残留（不再动）**：`agent/inbox/spliced` 事件不在 `event_full_text` 的类型白名单里，
+所以该类命中（如 seq 4278）的片段仍退回未清洗的原始行。它与同内容的 `user/message`
+事件重复，功能上不缺东西，只是难看。
+
+### 没做（留给下一轮）
+
+- `scan_quote` 只扫当前 live domus；旧 domus 与 `backups/` 是导出副本，刻意不扫
+  （两份真相）。需要时再说，不加开关就不加。
+- 字符级 trigram 索引（`TODO-SEARCH-NEXT` #2）：本次证明**扫描已经够快**，先别建索引。
+
+## 2026-11-10 — 段级找回：跨段并查 + 段明细 + 「在窗口」口径
+
+### 起因
+
+一次真实失效：长会话被压缩 4 次，用户在 t195 问「之前聊过为什么拉丁贵族控制教会会遭反弹」，
+agent 连查三次全空，最后靠解压原始日志 `grep` 才找到。真相是内容在 `seq 5550/5551/5553`，
+属于第 3 段（id=865），而它查的是第 2 段（id=864）——**一个字的差别**。
+更隐蔽的一层：检索库把**当前上下文窗口**里的内容也建了索引，于是「越讨论某词越搜不到它的历史」。
+
+> 案例全文与取证数字：`用户笔记/检索/2026-11-10-压缩找回-段边界失效与在窗口污染.md`
+> 决策：DESIGN.md「已拍板（2026-11-10 · 段边界与「在窗口」口径）」#32–#35
+
+### 改了什么
+
+- **`omnibus.py`**：`OmnibusHit.in_context` + `_shadowed_seqs()` / `_mark_in_context()`；
+  `search()` 增 `session` / `in_context` 两个参数（off / mark / **demote 默认** / exclude）。
+  exclude 排空时**回退并明说**，绝不静默交空。messages 源 select 补 `seq`（判定依据）。
+- **`server.py`**：
+  - `archive_grep(record_id, query, limit, session)`——`session` 给定时跨该会话全部段并查、
+    命中标注 `[段 N]`；未命中时列出兄弟段并声明「只代表这一段没有」，并提示换词族。
+  - 新增 `archive_list(session)`：段明细（id/turn/遮蔽数/**真实 seq 跨度**/摘要首句）。
+  - `search_OMNIA(session, in_context)` 透传；工具描述写清「你的会话 id 在 system prompt 里」。
+  - 措辞修正：`archive_expand` 的「位置跨度」标明 **不是 seq 区间**；`archive_find` 明说
+    「摘要是整场累计梗概，不能回答是哪一段」。
+- **`tools/replay/replay_segment_recall.py`**（新）：金标重放，12 项断言。
+
+### 实测（2026-11-10 18:15）
+
+```
+③ archive_list  → 4 段，865 同时报出 seq 5083..7049 与 surface 5661..6545
+① archive_grep(session=f25a9bc0, 诺曼) → 命中 7 条，金标 5550/5551/5553 全中且标「段 865」
+① archive_grep(record_id=864, 诺曼)      → 未命中 + 列出其余 3 段 + 「只代表这一段」
+④ 不传 session：top-4 全是当前会话 60 秒前的自述（污染复现）
+④ 传 session+demote：当前会话 8 条后置，前 4 名全部换成别的会话
+13/13 PASS
+```
+
+### 已知限制
+
+- 维护标记（`maintenance.enabled`）**只在进程启动时读取**：改配置不会停掉已在跑的收割器，
+  必须重启 MCP 才生效。本次已实测确认（代码里 `_harvest_allowed()` 读 `self._runner._cfg`）。
+- `in_context` 的 seq 比对未带 `source_gens`：跨代际（v3→v4 重编号）会有误判窗口，
+  目前靠「当前会话通常只有一代」兜住，属已知欠债。
+
+---
+
+## 2026-11-08 — 开发工具：`pyrightconfig.json`（语义导航 + 类型边界）
+
+### 起因
+
+改检索 / 分表这类跨模块工作时，`grep` 只能给字符串命中。「这个函数还有谁在调」
+「`get_db` 定义在哪」在 `core/` 那串依赖链上全靠文本搜索，容易漏也容易误判。
+加一份 pyright 配置，让编辑器 / agent 能走 `findReferences` / `goToDefinition`，
+把「查」从猜变成问。
+
+### 改了什么
+
+- 新增 `pyrightconfig.json`：`include` = `melquiades/` `tools/` `tests/` `download_models.py`；
+  `exclude` = `_backup/` `plugins/` `logs/`；`typeCheckingMode: off` —— **只要导航，不接管类型检查**，
+  免得给一个跑得好好的仓塞进几百条无关报错。
+- `venv` 钉 `~/ai-services`：启动器 `mcp服务.toml` 里 `vpy = ${va}/bin/python3`、
+  `va = ${home}/ai-services`，服务本就跑在这个 venv 上。**类型检查与运行时必须指同一解释器**，
+  否则会出现「编辑器说有、跑起来说没装」。
+- `.gitignore` 加 `.pyright/`（防御性：当前实测未生成该目录）。
+
+### 实测
+
+`pyright --outputjson`：**102 个文件 / 0 error / 1 warning / 6.3 s**。
+唯一 warning 是 `melquiades/cli.py:183` 的注解用了 `Any`；该文件第 14 行有
+`from __future__ import annotations`，注解不求值 ⇒ 不是运行时错误，**未改代码**。
+
+### 性质
+
+纯开发期工具，不影响运行；随下次更新一并发布。
+
+---
+
 ## 2026-11-07（夜）— 自造词检索：短语路 + 重排接入统一检索
 
 ### 起因

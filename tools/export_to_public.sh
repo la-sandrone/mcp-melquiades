@@ -53,6 +53,11 @@ ALLOW_TOOLS=(
   tools/verify_archive_v2.py
   tools/bench_search.py          # 基准脚本（数据由 --build 从本机库生成，不随包）
   tools/extract_replay_calls.py  # 回查调用抽取器（源目录必须显式 --dir）
+  tools/replay/probe_quote_recall.py
+  #   ↑ 复算「引文查询为什么捞不到」的四个数（覆盖率 / 候选规模与目标名次 /
+  #     限定后的名次 / 扫描耗时）。**准入理由**：与 replay/ 其它脚本不同，它
+  #     不硬编码任何语料路径 —— 会话来自 --session（在 live domus 里前缀匹配），
+  #     配置来自 --config（默认取仓库根的 config.yaml）。闸门第 [4] 段会再验一次。
 )
 
 # 绝不能进发布件的（命中即 FAIL）——凭据与本地运行时配置。

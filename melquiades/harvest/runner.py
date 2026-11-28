@@ -54,6 +54,50 @@ def _gens_of(filename: str) -> int:
     """同上，但非会话日志名退化为 0（供 guid 计算路径使用）。"""
     return _gens_of_filename(filename) or 0
 
+def discover_session_logs(root: Path | str, *, warn: bool = True) -> list[str]:
+    """扫描 DSH 会话目录，返回所有会话日志文件绝对路径（按 mtime 降序）。
+
+    ★ 同一会话目录内取【代数最大】的那一份 —— 即"在用者"。
+    依据（2026-09-26 修）：
+      · 规范名：session.jsonl.zstd = 代 0，session.vN.jsonl.zstd = 代 N
+      · 官方迁移把新代际【发布在旧文件旁】，旧文件保持字节与 inode 不变
+        （本机实测 9 个目录 gen-0 与 v3 并存）⇒ 一个目录里可能有多代
+      · 在用的永远是最高代际（v3→v4 后 v3 冻结、v4 才在写）。
+        旧写法"按固定优先级取先命中的"会静默盯着冻结文件 ——
+        看起来收割正常，实际永远读不到新数据。
+      · 旧写法还把名字写死为（"session.v3.jsonl.zstd", "session.jsonl.zstd"），
+        故 v4 及以后【根本发现不了】。改为按名解析代数后，v5/v6… 无需改码。
+
+    ★ 这个函数是**唯一**的会话文件枚举入口（2026-11-28 抽出）：收割器与
+      scan_quote 都调它。抄第二份等于制造两份真相 —— 一份认 v4、一份还认 v3，
+      而症状是「某条路永远找不到新会话」，不报错。
+    """
+    root = Path(root)
+    if not root.is_dir():
+        if warn:
+            logger.warning("sessions 目录不存在: %s", root)
+        return []
+
+    by_dir: dict[str, str] = {}
+    for dirpath, _dirs, files in os.walk(root):
+        # ★ 同一目录取【代数最大】的那一份 —— 即在用者。
+        best: Optional[tuple[int, str]] = None
+        for name in files:
+            gens = _gens_of_filename(name)
+            if gens is None:
+                continue          # 非会话日志名（lock / tmp / 其它）一律不看
+            if best is None or gens > best[0]:
+                best = (gens, name)
+        if best is not None:
+            by_dir.setdefault(dirpath, os.path.join(dirpath, best[1]))
+
+    found = list(by_dir.values())
+    try:
+        found.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    except OSError:
+        pass
+    return found
+
 
 @dataclass
 class HarvestStats:
@@ -119,30 +163,7 @@ class HarvestRunner:
           · 旧写法还把名字写死为 ("session.v3.jsonl.zstd", "session.jsonl.zstd")，
             故 v4 及以后【根本发现不了】。改为按名解析代数后，v5/v6… 无需改码。
         """
-        root = self._cfg.sessions_path
-        if not root.is_dir():
-            logger.warning("sessions 目录不存在: %s", root)
-            return []
-
-        by_dir: dict[str, str] = {}
-        for dirpath, _dirs, files in os.walk(root):
-            # ★ 同一目录取【代数最大】的那一份 —— 即在用者。
-            best: Optional[tuple[int, str]] = None
-            for name in files:
-                gens = _gens_of_filename(name)
-                if gens is None:
-                    continue          # 非会话日志名（lock / tmp / 其它）一律不看
-                if best is None or gens > best[0]:
-                    best = (gens, name)
-            if best is not None:
-                by_dir.setdefault(dirpath, os.path.join(dirpath, best[1]))
-
-        found = list(by_dir.values())
-        try:
-            found.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-        except OSError:
-            pass
-        return found
+        return discover_session_logs(self._cfg.sessions_path)
 
     # ── 收割后补嵌 ──
 

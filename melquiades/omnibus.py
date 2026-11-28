@@ -28,9 +28,11 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import os
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -65,7 +67,8 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         #   平均耗时 857ms → 839ms（基本不变）。
         #   这是「打捞不出来」的最后一环：查询侧改完、索引建好，但路没开等于白建。
         "vec": True,
-        "select": "guid, session_id, ev_type, kind, role, ev_time, body",
+        # ★ seq 是 in_context 判定的依据（DESIGN #32）：遮蔽集只记 seq。
+        "select": "guid, session_id, seq, ev_type, kind, role, ev_time, body",
         "where": "body IS NOT NULL",
     },
     "compactions": {
@@ -104,6 +107,14 @@ LIKE_SUPPLEMENT_SCORE = 0.05
 # 分数分布形状，也不会因为某条原本分低就永远追不上；加性会。
 WORKSPACE_BOOST = 1.25
 
+# 上下文窗口口径（DESIGN #32，2026-11-10）。
+# 为什么要有它：检索库把**当前上下文窗口里的内容**也建了索引 ⇒ 你正在讨论 X，
+#   就不断把 X 写进库（收割 60s 一轮）⇒ 每路 top-limit 被自己占满 ⇒ 历史被挤出池。
+# 实测那次：查「维护标记」，前 4 名全是 60 秒前自己写下的推理。
+# 判定：命中属于**当前会话**、且其 seq 不在该会话任何压缩档案的遮蔽集里 ⇒ 仍在窗口内。
+# 模式：off（不判）| mark（只标注）| demote（后置，默认）| exclude（排除，带回退护栏）
+IN_CONTEXT_MODES = ("off", "mark", "demote", "exclude")
+
 # 递补（#17）：去重后不足 limit 时，把每路取数放大这么多倍重跑一次。
 # 为什么是乘性放大而不是逐个补：加深取数是**一次 SQL**，逐个补是 N 次。
 DEEPEN_FACTOR = 4
@@ -113,6 +124,10 @@ MAX_PER_ROUTE = 200
 # 理由：短语要求**逐 token 相邻**，整句问句基本恒为 0 命中，白付一次索引查询；
 #   而真正的子串需求（生造词 / 标识符 / 路径片段）token 数总是很少。
 PHRASE_MAX_TOKENS = 3
+
+# 限定到一场会话时，每路取数的下限（见 search() 里的注释）。
+# 实测依据：整句查询在目标场内的排名是第 7~8 名 —— limit=5 时永远取不到。
+IN_SESSION_FETCH_FLOOR = 20
 
 
 @dataclass
@@ -125,6 +140,9 @@ class OmnibusHit:
     meta: dict[str, Any] = field(default_factory=dict)
     # 跨编码器分数（只有进过重排池的才有；None = 没排）
     rerank_score: Optional[float] = None
+    # 是否仍在**当前上下文窗口**里（DESIGN #32）：只有 messages 源、
+    # 且调用方给了 session 时才可能为 True。
+    in_context: bool = False
 
 
 def _clip(text: str, query: str, width: int = 240) -> str:
@@ -178,6 +196,7 @@ def _row_meta(source: str, row: dict[str, Any], meta_index=None) -> dict[str, An
                 pass
         return {
             "session_id": sid,
+            "seq": row.get("seq"),
             "ev_type": row.get("ev_type") or "",
             "kind": row.get("kind") or "",
             "role": row.get("role") or "",
@@ -193,6 +212,54 @@ def _row_meta(source: str, row: dict[str, Any], meta_index=None) -> dict[str, An
         "occurred_at": str(row.get("occurred_at") or ""),
         "shadowed_count": row.get("shadowed_count"),
     }
+
+
+def session_staleness_note(db, session_id: str, *,
+                          max_age_min: int = 90) -> str:
+    """给「my_session 传的其实是别人」这个误用一条**可见**的提示（空串 = 不提示）。
+
+    为什么需要它：参数名改成 my_session 之后，误用会大幅减少但不会消失
+    （模型读名字是宽松的）。而误用的后果是**静默的**——别人的内容被标成
+    「你已经有了」并后置到末位。2026-11-28 那次翻车正是如此。
+
+    判据（保守，宁可漏报不可误报）：该会话最后一条消息早于 max_age_min 分钟 ⇒
+    它不可能是「你此刻的上下文窗口」。库不可用/查不到 ⇒ 返回空串（不猜）。
+    """
+    sid = (session_id or "").strip()
+    if not sid or db is None:
+        return ""
+    if not sid.startswith("session-"):
+        sid = "session-" + sid
+    try:
+        # 同上：允许前缀（库里是 44 字符带 session- 前缀）
+        if len(sid) < 44:
+            row = db.query_one(
+                "SELECT MAX(ev_time) AS t FROM dsh_message WHERE session_id LIKE ?",
+                (sid + "%",))
+        else:
+            row = db.query_one(
+                "SELECT MAX(ev_time) AS t FROM dsh_message WHERE session_id=?",
+                (sid,))
+    except Exception:  # noqa: BLE001 —— 判断不出就别说，绝不猜
+        return ""
+    if not row or not row.get("t"):
+        return ""
+    last = row.get("t")
+    if isinstance(last, str):
+        try:
+            last = datetime.fromisoformat(last)
+        except ValueError:
+            return ""
+    if not isinstance(last, datetime):
+        return ""
+    age_min = (datetime.now() - last).total_seconds() / 60.0
+    if age_min <= max_age_min:
+        return ""
+    hours = age_min / 60.0
+    return (f"⚠ my_session={sid[:24]}… 的最后一条消息在 {hours:.1f} 小时前 —— "
+            "它多半**不是**你此刻的会话。若你要找的正是这一场，请改传 "
+            "in_session=「…」（my_session 只回答「我是谁」）。"
+            "本次的「窗口内后置」可能标错了对象。")
 
 
 class OmnibusSearcher:
@@ -235,6 +302,66 @@ class OmnibusSearcher:
 
     # ── 取数口径：事件白名单 + inbox 档位（DESIGN.md #8/#9/#10）──────────
 
+    # ── 上下文窗口（DESIGN #32）──────────────────────────────────
+
+    def _shadowed_seqs(self, session_id: str) -> set[int]:
+        """该会话所有压缩档案的遮蔽 seq 并集；无档案 ⇒ 空集（整场都是活窗口）。
+
+        ★ 必须按会话取：seq 只在会话内唯一（跨会话会撞号，实测两次）。
+        ★ 不缓存：压缩发生时遮蔽集在增长，缓存会让判定悄悄过期。
+        """
+        sid = (session_id or "").strip()
+        if sid.startswith("session-"):
+            sid = sid[len("session-"):]
+        if not sid:
+            return set()
+        try:
+            # ★ 支持前缀（人习惯只报 8 位）：库里 dsh_session 是 36 字符裸 uuid。
+            #   精确匹配会把前缀查询变成「空遮蔽集」=「整场都没压过」，
+            #   于是那条会话的命中被全部标成 in_context 并后置 —— 静默、且方向相反。
+            if len(sid) < 36:
+                rows = self._r._db.query(
+                    "SELECT shadowed_seqs FROM dsh_compaction WHERE dsh_session LIKE ?",
+                    (sid + "%",), readonly=True)
+            else:
+                rows = self._r._db.query(
+                    "SELECT shadowed_seqs FROM dsh_compaction WHERE dsh_session=?",
+                    (sid,), readonly=True)
+        except Exception as exc:  # noqa: BLE001 —— 判定失败不能拖垮检索
+            logger.warning("in_context: 取遮蔽集失败（%s）⇒ 本次不判窗口", exc)
+            return set()
+        out: set[int] = set()
+        for r in rows:
+            try:
+                out.update(int(x) for x in json.loads(r.get("shadowed_seqs") or "[]"))
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def _mark_in_context(self, merged: dict, session_id: str) -> tuple[int, int]:
+        """给命中打 in_context；返回 (窗口内条数, 遮蔽集大小)。"""
+        target = (session_id or "").strip()
+        if not target.startswith("session-"):
+            target = "session-" + target
+        shadow = self._shadowed_seqs(session_id)
+        n_ic = 0
+        for h in merged.values():
+            if h.source != "messages":
+                continue
+            meta = h.meta or {}
+            if (meta.get("session_id") or "") != target:
+                continue
+            seq = meta.get("seq")
+            if seq is None:
+                continue
+            try:
+                h.in_context = int(seq) not in shadow
+            except (TypeError, ValueError):
+                continue
+            if h.in_context:
+                n_ic += 1
+        return n_ic, len(shadow)
+
     def _cfg_search(self):
         cfg = getattr(self._r, "_cfg", None)
         return getattr(cfg, "search", None)
@@ -243,14 +370,60 @@ class OmnibusSearcher:
         sc = self._cfg_search()
         return tuple(getattr(sc, "stopwords", ()) or ())
 
-    def _source_extra(self, source: str) -> tuple[str, tuple]:
-        """返回该源的附加 WHERE 片段与参数。目前只有 messages 有。
+    @staticmethod
+    def _norm_session_id(raw: str) -> str:
+        """把会话 id 归一到库里的形态（dsh_message.session_id 存 "session-<uuid>"）。
+
+        为什么必须归一：库里 char(44) = "session-" + 36；而人/环境变量/目录名
+        这三种来源给的是三种写法。少一个前缀 ⇒ 0 命中，且**看起来像「没这个会话」**。
+        """
+        sid = (raw or "").strip()
+        if not sid:
+            return ""
+        return sid if sid.startswith("session-") else "session-" + sid
+
+    def _session_extra(self, source: str, in_session: str) -> tuple[str, tuple]:
+        """in_session ⇒ (SQL 片段, 参数)。messages 与 compactions 有「会话」维度。
+
+        ★ 必须在 SQL 里生效，不能掺进 _hydrate：侧表取数先 LIMIT 后过滤，
+          一旦把限定放到回表阶段，「前 5 条全不是这一场的」就等于白给
+          （实测目标在目标场内排第 7~8）。
+
+        ★ 两个源的列名与格式**都不一样**，别指望一个条件通用：
+          messages.session_id  = "session-<uuid>"（44 字符，带前缀）
+          dsh_compaction.dsh_session = "<uuid>"（36 字符，裸的）
+          2026-11-28 实测：只限 messages 时，压缩摘要照样把别的会话顶上 top-5。
+
+        ★ draftpad **不限定**：草稿纸是跨会话的知识账本，
+          按会话过滤会把「你早就写过的那条」筛掉 —— 那是反需求。
+        """
+        raw = (in_session or "").strip()
+        if not raw:
+            return "", ()
+        sid = self._norm_session_id(raw)          # session-<uuid>
+        # ★ 允许**前缀**：人（和模型）报会话习惯只给 8 位（"9ec27135"），
+        #   而库里是 44 / 36 字符。精确匹配会把前缀查询变成「0 命中」，
+        #   看起来像「没这场会话」—— 本项目的头号大忌（假否定）。
+        if source == "messages":
+            if len(sid) < 44:
+                return "session_id LIKE ?", (sid + "%",)
+            return "session_id = ?", (sid,)
+        if source == "compactions":
+            bare = sid[len("session-"):] if sid.startswith("session-") else sid
+            if len(bare) < 36:
+                return "dsh_session LIKE ?", (bare + "%",)
+            return "dsh_session = ?", (bare,)
+        return "", ()
+
+    def _source_extra(self, source: str, in_session: str = "") -> tuple[str, tuple]:
+        """返回该源的附加 WHERE 片段与参数（事件白名单 + 会话限定）。
 
         ★ 白名单而非黑名单：DSH 升级可能新增控制面事件，黑名单会让新类型**默认自己漏进来**
           （症状沉默、延迟发作）。升级适配：与 known-event-types.ts 做差集。
         """
+        sess_sql, sess_params = self._session_extra(source, in_session)
         if source != "messages":
-            return "1=1", ()
+            return (sess_sql or "1=1"), sess_params
         sc = self._cfg_search()
         evs = list(getattr(sc, "messages_ev_types", ()) or ())
         inbox = str(getattr(sc, "inbox", "off") or "off")
@@ -259,9 +432,13 @@ class OmnibusSearcher:
         elif inbox == "both":
             evs = evs + ["agent/inbox/spliced"]
         if not evs:
-            return "1=1", ()
+            return (sess_sql or "1=1"), sess_params
         placeholders = ", ".join(["?"] * len(evs))
-        return "ev_type IN (" + placeholders + ")", tuple(evs)
+        ev_sql = "ev_type IN (" + placeholders + ")"
+        ev_params = tuple(evs)
+        if sess_sql:
+            return "(" + ev_sql + ") AND (" + sess_sql + ")", ev_params + sess_params
+        return ev_sql, ev_params
 
     def _hydrate(self, source: str, pairs: list, query: str) -> list[OmnibusHit]:
         """侧表模式：拿到 (id, score) 后回主表补 meta / snippet。
@@ -297,7 +474,8 @@ class OmnibusSearcher:
         return out
 
 
-    def _vec(self, source: str, emb: list[float], limit: int) -> list[OmnibusHit]:
+    def _vec(self, source: str, emb: list[float], limit: int,
+             in_session: str = "") -> list[OmnibusHit]:
         # **⚠️ 这是近似检索（ANN），结果不保证精确**
         #
         # MariaDB 的 `VECTOR KEY` 是 HNSW —— 近似最近邻，recall 可以低于 100%，
@@ -328,24 +506,42 @@ class OmnibusSearcher:
         #   主表不再背 VECTOR 索引 —— 这样主表上的 DDL 恢复 INPLACE/INSTANT。
         #   侧表只存 embedded=1 的行，天然避开「17 万条零向量污染 HNSW」。
         vec_table = spec.get("vec_table")
+        sess_sql, sess_params = self._session_extra(source, in_session)
         if vec_table:
             qv = json.dumps(emb)
-            sql = ("SELECT guid, VEC_DISTANCE_COSINE(v, VEC_FromText(?)) AS _dist "
-                   "FROM " + vec_table + " "
-                   "ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText(?)) ASC LIMIT ?")
-            rows = self._r._db.query(sql, (qv, qv, limit), readonly=True)
+            # ★ 侧表里没有 session_id ⇒ 有会话限定时必须 JOIN 主表。
+            #   2026-11-28 实测：漏了这一支，`in_session` 在向量路上**完全不生效**
+            #   （top-5 全是别的会话），而其余路都对 —— 结果看起来「有点相关」，
+            #   比整路空手更难发现。
+            if sess_sql:
+                sql = ("SELECT v.guid, VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) AS _dist "
+                       "FROM " + vec_table + " v "
+                       "JOIN " + spec["table"] + " m ON m.guid = v.guid "
+                       "WHERE (m." + sess_sql + ") "
+                       "ORDER BY VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) ASC LIMIT ?")
+                rows = self._r._db.query(sql, (qv,) + sess_params + (qv, limit),
+                                          readonly=True)
+            else:
+                sql = ("SELECT guid, VEC_DISTANCE_COSINE(v, VEC_FromText(?)) AS _dist "
+                       "FROM " + vec_table + " "
+                       "ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText(?)) ASC LIMIT ?")
+                rows = self._r._db.query(sql, (qv, qv, limit), readonly=True)
             pairs = [(str(r["guid"]), 1.0 / (1.0 + float(r.get("_dist") or 0.0)), "vector")
                      for r in rows]
             return self._hydrate(source, pairs, "")
+        # ★ in_session 必须进 SQL（不能事后过滤）：向量路本来就只给 top-k，
+        #   事后过一遍等于「k 条里碰巧有这一场的才算」，而 k 通常取 5。
+        extra_sql = (" AND (" + sess_sql + ")") if sess_sql else ""
         sql = (
             f"SELECT {spec['select']}, VEC_DISTANCE_COSINE(embedding, q.qv) AS _dist "
             f"FROM {spec['table']}, (SELECT VEC_FromText(?) AS qv) q "
-            f"WHERE embedded = 1 AND ({spec['where']}) "
+            f"WHERE embedded = 1 AND ({spec['where']}){extra_sql} "
             f"ORDER BY _dist ASC LIMIT ?"
         )
         # ★ 不吞异常：让 search() 记进 degraded_routes（DESIGN.md #16）。
         #   吞掉的表现是「0 命中 + ok:true」—— 比崩溃恶劣得多。
-        rows = self._r._db.query(sql, (json.dumps(emb), limit), readonly=True)
+        rows = self._r._db.query(sql, (json.dumps(emb),) + sess_params + (limit,),
+                                 readonly=True)
         out = []
         for row in rows:
             dist = float(row.get("_dist") or 0.0)
@@ -361,7 +557,8 @@ class OmnibusSearcher:
         return out
 
     def _fulltext(self, source: str, query: str, limit: int,
-                  diag: Optional[dict] = None) -> list[OmnibusHit]:
+                  diag: Optional[dict] = None,
+                  in_session: str = "") -> list[OmnibusHit]:
         """全文路。
 
         ★ 2026-11-07：**messages 源改走 NATURAL LANGUAGE MODE**（DESIGN.md #11 修订）。
@@ -374,6 +571,7 @@ class OmnibusSearcher:
         """
         spec = self._specs[source]
         extra_sql, extra_params = self._source_extra(source)
+        sess_sql, sess_params = self._session_extra(source, in_session)
         raw_expr = ""
         if source == "messages":
             expr = build_cjk_query_v2(query, self._stopwords())
@@ -405,6 +603,18 @@ class OmnibusSearcher:
         def _rows(ex: str) -> list[dict[str, Any]]:
             if fts_table:
                 col = spec["tok_col"]
+                # ★ 有会话限定时必须 JOIN 主表：侧表里没有 session_id，
+                #   而「先取 top-k 再过滤」等于把限定变成掷骰子（实测目标在
+                #   目标场内排第 7~8 名，k=5 时永远取不到）。
+                if sess_sql:
+                    sql = ("SELECT f.guid, MATCH(f." + col + ") AGAINST(? IN " + mode + ")"
+                           " AS _s FROM " + fts_table + " f "
+                           "JOIN " + spec["table"] + " m ON m.guid = f.guid "
+                           "WHERE MATCH(f." + col + ") AGAINST(? IN " + mode + ") "
+                           "AND (m." + sess_sql + ") "
+                           "ORDER BY _s DESC LIMIT ?")
+                    return self._r._db.query(
+                        sql, (ex, ex) + sess_params + (limit,), readonly=True)
                 sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN " + mode + ") AS _s "
                        "FROM " + fts_table + " "
                        "WHERE MATCH(" + col + ") AGAINST(? IN " + mode + ") "
@@ -447,7 +657,8 @@ class OmnibusSearcher:
             out.append(h)
         return out
 
-    def _phrase(self, source: str, query: str, limit: int) -> list[OmnibusHit]:
+    def _phrase(self, source: str, query: str, limit: int,
+                in_session: str = "") -> list[OmnibusHit]:
         """精确子串路 —— 把 n-gram 倒排当 q-gram 过滤器用（DESIGN #31 档 1）。
 
         原理：索引侧是 unigram + bigram，**相邻的 bigram 序列就等于原字符串**。
@@ -472,13 +683,26 @@ class OmnibusSearcher:
             return []
         phrase = '"' + " ".join(toks) + '"'
         fts_table = spec.get("fts_table")
+        sess_sql, sess_params = self._session_extra(source, in_session)
         if fts_table:
             col = spec["tok_col"]
-            sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) AS _s "
-                   "FROM " + fts_table + " "
-                   "WHERE MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) "
-                   "ORDER BY _s DESC LIMIT ?")
-            rows = self._r._db.query(sql, (phrase, phrase, limit), readonly=True)
+            if sess_sql:
+                # 同 _fulltext：侧表没有 session_id，限定必须进 JOIN
+                sql = ("SELECT f.guid, MATCH(f." + col + ")"
+                       " AGAINST(? IN BOOLEAN MODE) AS _s "
+                       "FROM " + fts_table + " f "
+                       "JOIN " + spec["table"] + " m ON m.guid = f.guid "
+                       "WHERE MATCH(f." + col + ") AGAINST(? IN BOOLEAN MODE) "
+                       "AND (m." + sess_sql + ") "
+                       "ORDER BY _s DESC LIMIT ?")
+                rows = self._r._db.query(sql, (phrase, phrase) + sess_params + (limit,),
+                                          readonly=True)
+            else:
+                sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) AS _s "
+                       "FROM " + fts_table + " "
+                       "WHERE MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) "
+                       "ORDER BY _s DESC LIMIT ?")
+                rows = self._r._db.query(sql, (phrase, phrase, limit), readonly=True)
             if not rows:
                 return []
             top = max(float(r.get("_s") or 0.0) for r in rows) or 1.0
@@ -519,7 +743,8 @@ class OmnibusSearcher:
                 out[i] = (txt[:cap] if txt else "(空)")
         return out
 
-    def _like(self, source: str, query: str, limit: int) -> list[OmnibusHit]:
+    def _like(self, source: str, query: str, limit: int,
+              in_session: str = "") -> list[OmnibusHit]:
         """字面兜底路 —— **保留，但退出排序**（DESIGN.md #14）。
 
         保留的真实理由（实测得出，别再写错）：
@@ -540,7 +765,7 @@ class OmnibusSearcher:
         spec = self._specs[source]
         if not query.strip():
             return []
-        extra_sql, extra_params = self._source_extra(source)
+        extra_sql, extra_params = self._source_extra(source, in_session)
         sql = (
             f"SELECT {spec['select']} FROM {spec['table']} "
             f"WHERE {spec['text_col']} LIKE ? ESCAPE '\\\\' AND ({spec['where']}) "
@@ -574,6 +799,9 @@ class OmnibusSearcher:
         workspace_mode: str = "off",
         current_cwd: str = "",
         rerank: Optional[bool] = None,
+        in_session: str = "",
+        my_session: str = "",
+        in_context: str = "",
     ) -> dict[str, Any]:
         """三路 × 多源，归一化融合。
 
@@ -596,6 +824,16 @@ class OmnibusSearcher:
         mds = [m for m in (modes or DEFAULT_MODES) if m in WEIGHTS]
         notes: list[str] = []
         per_route_n = int(per_source_limit or limit)
+        # ★ 限定到一场会话时，每路取数不能还是 limit：域小 ⇒ 多取几乎不花钱，
+        #   少取却会把正确答案挡在池外。实测（2026-11-28）：一条整句查询在该场内的
+        #   融合排名是第 7~8 名 ⇒ limit=5 时**永远取不到**，取到 20 才稳。
+        if (in_session or "").strip() and per_route_n < IN_SESSION_FETCH_FLOOR:
+            per_route_n = IN_SESSION_FETCH_FLOOR
+            notes.append(
+                "检索域已限定到会话 %s（messages + compactions；draftpad 是跨会话账本，"
+                "不按会话过滤）：每路至少取 %d 条（域小，多取不花钱；"
+                "否则整句查询的正确答案会落在第 7~8 名之外）"
+                % (self._norm_session_id(in_session), per_route_n))
 
         if not query:
             return {"hits": [], "stats": {}, "notes": ["查询串为空"]}
@@ -642,15 +880,19 @@ class OmnibusSearcher:
             for src in srcs:
                 plan = []
                 if "vector" in mds and emb is not None:
-                    plan.append(("vector", lambda s=src: self._vec(s, emb, per_n)))
+                    plan.append(("vector",
+                                 lambda s=src: self._vec(s, emb, per_n, in_session)))
                 if "fulltext" in mds:
                     plan.append(("fulltext",
                                  lambda s=src: self._fulltext(s, query, per_n,
-                                                              diag.setdefault(s, {}))))
+                                                              diag.setdefault(s, {}),
+                                                              in_session)))
                 if "phrase" in mds and src == "messages":
-                    plan.append(("phrase", lambda s=src: self._phrase(s, query, per_n)))
+                    plan.append(("phrase",
+                                 lambda s=src: self._phrase(s, query, per_n, in_session)))
                 if "like" in mds and with_like:
-                    plan.append(("like", lambda s=src: self._like(s, query, per_n)))
+                    plan.append(("like",
+                                 lambda s=src: self._like(s, query, per_n, in_session)))
                 for mode, fn in plan:
                     # ★ 逐路捕获（#16）：某一路挂了要**说出来**，不能静默返回 0 命中。
                     #   实测风险：桥持一条长连接，WSL relay 抖一次就可能废掉它 ——
@@ -712,6 +954,22 @@ class OmnibusSearcher:
                 notes.append("去重后仅 %d 条 < limit=%d，已加深取数至每路 %d 条（现 %d 条）"
                              % (before, limit, deep, len(merged)))
 
+        # ── ④ 上下文窗口（DESIGN #32）──
+        #   为什么排在重排之前：要先把候选集确定下来，重排只负责池内顺序。
+        ic_mode = (in_context or "").strip().lower() or ("demote" if my_session else "off")
+        if ic_mode not in IN_CONTEXT_MODES:
+            notes.append("⚠ in_context=%r 不认识，按 off 处理（可选 %s）"
+                         % (in_context, "/".join(IN_CONTEXT_MODES)))
+            ic_mode = "off"
+        ic_excluded: list = []
+        if ic_mode != "off" and my_session:
+            n_ic, n_shadow = self._mark_in_context(merged, my_session)
+            notes.append("上下文窗口：会话 %s 已压 %d 条 seq ⇒ 窗口内命中 %d 条（mode=%s）"
+                         % (my_session, n_shadow, n_ic, ic_mode))
+            if ic_mode == "exclude" and n_ic:
+                ic_excluded = [h for h in merged.values() if h.in_context]
+                merged = {k: v for k, v in merged.items() if not v.in_context}
+
         # ── 工作区作用（#15）：默认 boost，可选 filter，绝不猜 ──
         #   为什么默认是加权而不是硬过滤：跨工作区找回是真实需求
         #   （本次排查就是从 melquiades 找冰质星球的东西），硬过滤会让这个能力消失。
@@ -770,6 +1028,21 @@ class OmnibusSearcher:
                 rr_info = {"applied": False, "error": (outcome.error or "")[:200]}
                 notes.append("⚠ 重排失败，已退回融合序：%s" % (outcome.error or "")[:120])
 
+        # ── ④ 降权：窗口内的**排到末位**（不删）──
+        #   为什么不用乘分：重排已经按自己的分数重排过，乘分会互相打架；
+        #   稳定分区的语义直白——「还在，但你上下文里已经有了」。
+        if ic_mode == "demote":
+            ic_hits = [h for h in ranked if h.in_context]
+            if ic_hits:
+                ranked = [h for h in ranked if not h.in_context] + ic_hits
+                notes.append("窗口内 %d 条已后置（不删；要整段排除传 in_context=exclude）"
+                             % len(ic_hits))
+        # ── ④ 护栏：排除后 0 条 ⇒ 回退并明说，绝不静默交空 ──
+        if ic_mode == "exclude" and not ranked and ic_excluded:
+            ranked = sorted(ic_excluded, key=lambda x: -x.score)
+            notes.append("⚠ 排除窗口内容后 0 条 ⇒ 已回退：这些命中**都在你当前上下文里**，"
+                         "不需要再检索（要原文请直接看上文）")
+
         # ── 上限：源数 × 路数 × limit，**同分不截** ──
         hard_cap = max(limit * len(srcs) * len(mds), limit)
         if len(ranked) > hard_cap:
@@ -787,6 +1060,12 @@ class OmnibusSearcher:
             "hard_cap": hard_cap,
             "returned_after_dedup": len(ranked),
             "degraded_routes": degraded,
+            # ★ ④：窗口口径必须可审计——否则「为什么这条没排前面」又变成静默行为。
+            "in_context": {"mode": ic_mode, "my_session": my_session,
+                           "hits": sum(1 for h in ranked if h.in_context)},
+            # ★ #36：检索域必须可审计 —— 「这次只搜了一场」要能被看见，
+            #   否则「0 命中」又会被误读成「库里没有」。
+            "in_session": self._norm_session_id(in_session),
             # ★ A3：把「查询侧到底用了哪些词、丢了哪些词」变成可审计对象。
             #   这次误伤的全部损失原本都是静默的 —— 剪枝必须在第一眼被看到。
             "query_terms": diag,

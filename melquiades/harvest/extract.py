@@ -174,22 +174,30 @@ def event_digest(ev: dict, limit: int = 0) -> str:
     return text if limit <= 0 else text[:limit]
 
 
-def _collect_texts(node: Any, out: list[str], depth: int = 0) -> None:
-    """递归收集结构中**所有** `text` 字段（不短路）—— 供完整取回原文用。"""
+def _collect_texts(node: Any, out: list[str], depth: int = 0,
+                   include_reasoning: bool = False) -> None:
+    """递归收集结构中**所有** `text` 字段（不短路）—— 供完整取回原文用。
+
+    include_reasoning=True 时把 `reasoning` 键也当正文收进来（**只给扫描/展示用**）。
+    默认关闭：`archive_fetch` 的「原文」口径是**正文**，把推理并进去会让输出成倍变长，
+    而推理不是档案要陈列的东西。
+    """
     if depth > 10:
         return
     if isinstance(node, dict):
         for k, v in node.items():
             if k == "text" and isinstance(v, str):
                 out.append(v)
+            elif include_reasoning and k == "reasoning" and isinstance(v, str):
+                out.append(v)
             elif isinstance(v, (dict, list)):
-                _collect_texts(v, out, depth + 1)
+                _collect_texts(v, out, depth + 1, include_reasoning)
     elif isinstance(node, list):
         for item in node:
-            _collect_texts(item, out, depth + 1)
+            _collect_texts(item, out, depth + 1, include_reasoning)
 
 
-def event_full_text(ev: dict) -> str:
+def event_full_text(ev: dict, include_reasoning: bool = False) -> str:
     """
     取回事件的**完整**文本（拼接全部 ContentBlock）。
 
@@ -200,13 +208,18 @@ def event_full_text(ev: dict) -> str:
     为什么必须分开：`_find_text` 是「找到第一段就返回」，用于取原文会
     **静默丢内容**（实测：同一 seq，recall_fetch 返回的正文比
     只取首段的版本多出整张表格）。
+
+    ★ `include_reasoning` 默认 **False**（DESIGN #42，2026-11-28 拍板）：
+      「原文」= 正文。推理块不是档案要陈列的东西，并进去只会让 archive_fetch
+      的输出成倍变长。需要它的只有**扫描/展示**那条路（scan_quote 取片段），
+      那里显式传 True —— 否则「只在推理里出现的内容」会被展示成一段未清洗的 JSON。
     """
     t = ev.get("type", "")
     data = ev.get("data") or {}
     parts: list[str] = []
 
     if t in ("user/message", "assistant/message", "tool/result"):
-        _collect_texts(data, parts)
+        _collect_texts(data, parts, 0, include_reasoning)
     elif t == "tool/call":
         name = data.get("name", "")
         args = data.get("arguments", "")

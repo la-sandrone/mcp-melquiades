@@ -1006,6 +1006,32 @@ def iter_chunks(text):
 2. **误启动的 MCP 能看见**：`messages_table` 非空 ⇒ 检索侧可改读重建中的表（**待接线**）。
 3. **后来的人/程序一眼知道**：`reason` + `since` 写进配置，`melquiades status` 可回显。
 
+#### ⚠ 生效条件：**仅冷启动**（2026-11-10 实测订正）
+
+`_init_state()` 在进程启动时 `Config.load()` **一次**，之后所有判断都读内存里的 `_cfg`：
+
+- `harvest/scheduler.py::_harvest_allowed()` → `self._runner._cfg`
+- `harvest/runner.py::run_once()` → `self._cfg`
+- `server._start_triggers()` 里的 `enabled` 判定 → `_cfg.maintenance`
+
+⇒ **改 `config.yaml` 对已经在跑的进程无效**：收割照跑、启动期 DDL 也照跑。
+上一句「收割器自己看标志就停」只在**冷启动**成立。
+
+更坏的组合是「看起来已停，其实没停」：`melquiades status` / `rebuild_dsh_message.py preflight`
+读的是**磁盘上的配置**，会显示 `enabled=true`，而活进程仍按旧的 `harvest_enabled` 在写。
+
+正确顺序：**先挂标记 → 再重启 MCP**（`kill` 后 DSH 会自动拉起同一进程，2026-11-10 实测两次；
+或按 `AGENTS.md` 用 `./start-web.py --stop`）。挂完立刻用 `preflight` 回读一次，
+确认 `Config.load` 能吃掉这一行 —— 那是唯一不需要重启就能做的校验。
+
+对新启动的进程，`enabled=true` 三处都生效：跳过 `ensure_tables` / `ensure_all_vectors`
+（`server.py:1165`）、不起启动扫与定时器（`server.py:1193`）、桥直接返回「维护中」。
+
+##### 顺手记一条操作陷阱
+
+在 `run_code` 这类**环境变量被清空**的进程里跑 git（`process.env` 起始为空），
+`HOME` 缺失 ⇒ git 读不到 `~/.gitconfig` ⇒ 报 `Author identity unknown` 而提交失败。
+提交命令要显式带 `HOME=/home/<user>`。
 #### 为什么必须挡在调度器而不是 runner
 
 窗口内写进旧表的行，会在 RENAME 之后表现为「最新几分钟的内容消失」——**静默丢数据**。
@@ -1080,6 +1106,90 @@ run_once 结果: trigger=manual files_seen=0 errors=['harvest blocked by mainten
 ```
 
 ⇒ 现在**开 DSH 也不会干扰迁移**：不收割、不跑 DDL、检索直接说「维护中」。
+
+---
+
+### 已拍板（2026-11-10 · 段边界与「在窗口」口径）
+
+> 触发场景：一次真实失效——答案落在第 3 个压缩段，检索只搜了第 2 段，返回「未命中」；
+> 而提示语读起来像整场会话都没有。案例全文见 `用户笔记/检索/2026-11-10-压缩找回-段边界失效与在窗口污染.md`。
+
+| # | 问题 | 决定 |
+|---|---|---|
+| 32 | 检索要不要排除「还在上下文窗口里」的内容 | **要**。传 `session` 才启用；默认 `demote`（后置、不删），可选 `mark` / `exclude`（带回退护栏） |
+| 33 | `archive_grep` 的检索域是「段」还是「会话」 | **都支持**；给 `session` 就跨段并查并标注 `[段 N]`；**未命中必须列兄弟段**并声明「只代表这一段没有」 |
+| 34 | 调用方怎么知道一场会话有几段 | 新增 `archive_list(session=)`：id / turn / 遮蔽数 / **真实 seq 跨度** / 摘要首句 |
+| 35 | 摘要能不能用来定位「是哪一段」 | **不能**。摘要是整场累计梗概；只回答「要不要展开这场会话」 |
+
+#### 32 的病根（代码事实）
+
+三个源的可过滤条件原本只有 `deleted_at IS NULL` / `body IS NOT NULL` + ev_type 白名单 / `1=1`
+（`omnibus.py:46-81`）；`search()` 签名（`omnibus.py:567-577`）里**没有任何** per-session 参数。
+`dsh_message.is_shadowed` **不是**这件事——它 = body 含 `░` 的替换桩，全库仅 1,724 行，
+与遮蔽集（样本会话 2,543 条 seq）差两个数量级。
+
+正反馈回路：讨论 X → 60s 内进库 → X 的新文本最贴 X → 每路 top-limit 被自己占满 → 历史出局 → 「没有」。
+**实测**：查「维护标记」，不传 session 时前 4 名全部是 60 秒前自己写下的推理。
+
+#### 判定式
+
+对会话 S：`已压段 = ⋃ shadowed_seqs(S 的每条档案)`，`活窗口 = S 的全部 seq − 已压段`；
+命中 `in_context = (session_id == S) and (seq ∉ 已压段)`。
+三个必须带上的约束：① 带 `session_id`（seq 只在会话内唯一）；② 带 `source_gens`（跨代际 seq 会重编号）；③ 不缓存。
+
+#### 为什么默认是「后置」而不是「删除」
+
+刚压完那一刻，窗口里的内容可能还没被任何档案覆盖；硬删会造出「刚聊过却搜不到」的空洞。
+后置保可读性，`exclude` 留给明确知道自己在做什么的调用方；且 `exclude` 若把结果排空，**必须回退并明说**
+「这些命中都在你当前上下文里」——否则又是一次「未命中＝不存在」。
+
+#### 会话 id 从哪来
+
+DSH 三个面里只有一个给得到：shell 工具每次执行注入 `DSH_SESSION_ID`（`shell-env/src/index.ts:162`）；
+MCP 是常驻进程，**没有** per-session 变量；system prompt 由 preset 的 `{{session_id}}` 渲染
+（`profiles/web/cordis.patch.yml` 5 处）。⇒ **由模型把 system prompt 里那个 id 原样当参数传进来**。
+
+#### 复算
+
+`tools/replay/replay_segment_recall.py`——金标会话 `f25a9bc0`（「p社mod处理（1）：CK3」），13 项断言。
+
+---
+
+### 已拍板（2026-11-28 · 引文查询与检索域）
+
+> 触发场景：一次真实失效——用户让「在 session-X 里搜这句话，读读附近的讨论」，
+> 四个查询全落空，最后靠 `zstd -dc | grep` 才找到。真相是目标在**未压缩的尾部**，
+> 而 `archive_grep` 只覆盖压缩遮蔽区（11.6%），且「0 命中」被提示成「词不对」。
+> 案例与数字：CHANGELOG 2026-11-28；判据测试：`tests/test_quote.py`、`tests/test_in_context.py`。
+
+| # | 问题 | 决定 |
+|---|---|---|
+| 36 | 「给一整句原话」该走哪条路 | **新增字符级扫描路（`scan_quote`）**，不经过分词与排序。判据：含引号/含标点/长度 ≥ 8 汉字 ⇒ 走它。理由：排序路对整句是结构性劣势（27,158 候选、目标第 221 名、每路 limit=5 ⇒ 恒不可达），而子串扫描全库 5.2 秒、指定会话 57 ms。 |
+| 37 | 标点要不要归一 | **归一，但只归一查询**：把查询编译成「字间允许 `[\W_]*`」的正则。反例代价：归一原文要重写 1.7 GB（32 MB/s ⇒ 104 秒）。 |
+| 38 | 检索域参数怎么命名 | `search_OMNIA(session=)` **删除**，改 `in_session`（要找哪一场）+ `my_session`（我是谁）。二者语义正交、名字自解释。理由：同名反义 = 把「要找的东西」标成「我已经有了」并后置，且实测该误用会**静默**发生。<br>★ 同日补：`session` 仍留在签名里，但只作**防呆线**——传了就立刻 ERROR 并指路。实测客户端会把不认识的参数**静默丢弃**，于是「以为限定了一场、其实搜了全库」，而结果看起来完全正常。 |
+| 39 | 带会话限定时能不能「先取 top-k 再过滤」 | **不能**。`dsh_message_fts` 无 session_id ⇒ 必须 JOIN 主表。实测：限定进 SQL 后目标第 1~2 名，事后过滤则受 limit 截断（5 条）摆布。 |
+| 40 | `archive_grep` 的检索域要不要扩到全场 | **不扩**。它的价值恰是「压缩掉的东西」（原文唯一留存处）；未压缩的东西原文还在会话日志里，直接扫更快更准。**但未命中必须报覆盖率**，否则「域外」会被读成「词不对」。 |
+| 41 | 限定到一场时每路取几条 | **不少于 20**（`IN_SESSION_FETCH_FLOOR`）。理由：域小，多取几乎不花钱；而整句查询在该场内的融合排名是第 7~8 名，`limit=5` 时**永远取不到**。 |
+| 42 | reasoning 块算不算「原文」 | **不算**（用户 2026-11-28 选 A）。`event_full_text` 保持只收 `text` 键；新增 `include_reasoning=False` 开关，**只有 `scan_quote` 取片段时传 True**。理由：并进去等于改原文口径，`archive_fetch` 输出成倍变长，而推理不是档案要陈列的东西。代价：只在推理里出现的内容，`archive_grep`/`archive_fetch` 仍够不到 —— 这是有意的分工，不是遗漏。 |
+
+#### 36 的分界线（三条路各管一段）
+
+| 内容状态 | 唯一真相源 | 该用的工具 |
+|---|---|---|
+| 已压缩（上下文窗口外、但文件里还有） | 压缩档案 + 会话日志 | `archive_grep` / `archive_fetch` |
+| 未压缩（一直没被压过） | 会话日志本体 | `scan_quote`（字符级）/ `search_OMNIA` |
+| 摘要（有损 35:1） | `dsh_compaction` | `archive_find` / `search_OMNIA(compactions)` |
+
+★ 注意：压缩**不删文件**。所以 `scan_quote` 天然覆盖全场（含已压缩段）；
+  而 `archive_grep` 只覆盖遮蔽集。这是「谁扫得到」的分界，不是「谁更准」的分界。
+
+#### 38 的判据（怎么在返回里看出误用）
+
+`search_OMNIA(my_session=<别人的会话>)` ⇒ 该场命中全被标 `in_context` 并后置。
+现在返回体带两种可审计信号：
+
+- `注：上下文窗口：会话 X 已压 N 条 seq ⇒ 窗口内命中 M 条` —— N 若为 0 而该场明显压过，说明 id 没对上（前缀问题）。
+- 结果前置一行 `⚠ my_session=… 的最后一条消息在 N 小时前` —— 最后一条消息早于 90 分钟，基本不可能是「你此刻的窗口」。
 
 ---
 

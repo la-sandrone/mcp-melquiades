@@ -81,10 +81,20 @@ def test_event_full_text_collects_text_blocks():
     ev = _events()[1]  # assistant/message: reasoning + text 两个块
     full = event_full_text(ev)
     # `event_full_text` 收集的是 **`text` 字段**（ContentBlock 的正文键）；
-    # reasoning 块用的是 `reasoning` 键，不在其列 —— 这是当前实现的真实行为。
+    # reasoning 块用的是 `reasoning` 键，**默认**不在其列。
+    # 这是 DESIGN #42 拍板的口径：原文 = 正文（2026-11-28 用户选 A）。
     assert "已记录" in full
     # 与 event_digest 的分工：digest 只取首段，full 取全部 text 字段。
     assert event_digest(ev) == "已记录，并检索到 2 条相关旧记录。"
+
+
+def test_event_full_text_reasoning_is_opt_in():
+    """reasoning 只能**显式**要 —— 默认口径不许漂移（不然 archive_fetch 会变胖）。"""
+    ev = _events()[1]
+    assert "reasoning" not in event_full_text(ev).lower()
+    with_r = event_full_text(ev, include_reasoning=True)
+    assert len(with_r) >= len(event_full_text(ev))
+    assert "已记录" in with_r          # 正文仍在，不是替换而是追加
 
 
 def test_l3_excerpts_built_for_visible_shadowed_seqs():

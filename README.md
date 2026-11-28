@@ -147,7 +147,7 @@ DSH 会自动压缩长会话——把早期消息压成一段约 35:1 的摘要�
 
 ---
 
-## 2. 工具清单（10 个）
+## 2. 工具清单（14 个）
 
 | 工具 | 用途 |
 |---|---|
@@ -159,8 +159,21 @@ DSH 会自动压缩长会话——把早期消息压成一段约 35:1 的摘要�
 | `archive_find` | 检索压缩档案（摘要 + 防漏网层） |
 | `archive_expand` | 展开一条档案：摘要全文 + 遮蔽指针清单 |
 | `archive_fetch` | **取回被遮蔽事件的原文**（seq / guid 双入口） |
-| `archive_grep` | 在**某个压缩点**的遮蔽区内按关键词搜原文 |
+| `archive_grep` | 在**压缩遮蔽区**内按关键词搜原文（未命中必报覆盖率） |
+| `archive_list` | 一场会话被压过几次、每段盖了哪些 seq（含真实跨度） |
 | `archive_status` | 收割器与档案的健康检查 |
+| `scan_quote` | **按原话**扫会话全文：字符级、标点无关、含未压缩部分（全库约 5 s / 单场 60 ms） |
+| `search_OMNIA` | 跨源一次检索（草稿纸 / 会话正文 / 压缩摘要）；`in_session` 限定只搜哪一场 |
+| `message_context` | 按 guid 取一条会话正文 + 前后上下文 |
+
+**怎么选**（三条路各管一段，别混）：
+
+| 你要找的东西 | 用哪个 |
+|---|---|
+| **一整句原话**（带引号 / 带标点 / 「他之前说过」） | `scan_quote` |
+| 两三个词的**概念**，不确定在哪场会话 | `search_OMNIA` |
+| **已压缩掉**的段落里的原文 | `archive_grep` → `archive_fetch` |
+| 摘要级回顾 / 要不要展开某场 | `archive_find` / `archive_list` |
 
 ### 2.1 HTTP 桥（可选，与 MCP 同生共死）
 
@@ -222,6 +235,20 @@ pip install -e '.[embed]'
 > **嵌入代理（`server_bge.py`）不在本仓库。** 它是同门项目
 > [memoria-del-hielo] 里的一个双端口 BGE 嵌入 / 重排代理（9005 本地优先 / 9006 远端优先），
 > 本项目默认指向它。**没有嵌入代理时，向量路与精排路不可用，全文 / LIKE 路照常工作。**
+
+### 开发工具：pyright 语义导航（可选，2026-11-08）
+
+仓根有一份 `pyrightconfig.json`，把类型检查 / LSP 的边界钉死，并指向**运行时真实解释器**：
+
+- `include`：`melquiades/`、`tools/`、`tests/`、`download_models.py`
+- `exclude`：`_backup/`、`plugins/`、`logs/`
+- `venvPath` + `venv`：`/home/Castorice` + `ai-services` —— 与 MCP 启动器 `mcp服务.toml` 的
+  `vpy = ${va}/bin/python3`（`va = ~/ai-services`）**同一个解释器**。钉错就会出现
+  「编辑器说有这函数、跑起来说没装」。
+
+**纯开发期工具，不影响运行**——没有 pyright 也能起服务。实测 102 个文件 / 0 error / 6.3 s。
+唯一一条 warning 是 `melquiades/cli.py:183` 注解里用了 `Any`；该文件第 14 行有
+`from __future__ import annotations`，注解不求值 ⇒ **不是运行时错误**。
 
 ---
 
