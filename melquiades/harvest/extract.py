@@ -203,7 +203,7 @@ def event_full_text(ev: dict, include_reasoning: bool = False) -> str:
 
     与 `event_digest` 的分工：
       · `event_digest` 只取**首段** —— 供 L3 防漏网层（要短、要省）
-      · `event_full_text` **完整拼接** —— 供 archive_fetch / archive_grep
+      · `event_full_text` **完整拼接** —— 供 archive_fetch / compaction_grep
 
     为什么必须分开：`_find_text` 是「找到第一段就返回」，用于取原文会
     **静默丢内容**（实测：同一 seq，recall_fetch 返回的正文比
@@ -211,7 +211,7 @@ def event_full_text(ev: dict, include_reasoning: bool = False) -> str:
 
     ★ `include_reasoning` 默认 **False**（DESIGN #42，2026-11-28 拍板）：
       「原文」= 正文。推理块不是档案要陈列的东西，并进去只会让 archive_fetch
-      的输出成倍变长。需要它的只有**扫描/展示**那条路（scan_quote 取片段），
+      的输出成倍变长。需要它的只有**扫描/展示**那条路（session_grep_quote 取片段），
       那里显式传 True —— 否则「只在推理里出现的内容」会被展示成一段未清洗的 JSON。
     """
     t = ev.get("type", "")

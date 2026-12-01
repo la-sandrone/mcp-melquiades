@@ -254,7 +254,7 @@ export PYTHONPATH=.
 ```
 
 MCP 工具（7 个）：
-`draftpad_write` / `draftpad_scan` / `draftpad_amend` / `draftpad_find` / `draftpad_tags`
+`draftpad_write` / `draftpad_browse` / `draftpad_amend` / `draftpad_find` / `draftpad_tags`
 `archive_find` / `archive_expand` / `archive_status`
 
 ---

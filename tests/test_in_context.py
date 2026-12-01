@@ -4,9 +4,9 @@
 依赖: pytest
 
 为什么这个文件存在（2026-11-28）：
-  原先 search_OMNIA 的 in_context 参数**叫 session**，与 archive_grep(session=) 同名反义：
+  原先 omnia_search 的 in_context 参数**叫 session**，与 compaction_grep(session=) 同名反义：
   前者指「我是谁」，后者指「搜哪一场」。用户说「在 session-X 里搜这句话」时，
-  把 X 传给 search_OMNIA(session=X) 会把**要找的东西**标成「我已经有了」并后置。
+  把 X 传给 omnia_search(session=X) 会把**要找的东西**标成「我已经有了」并后置。
   那次翻车的链路见 CHANGELOG 2026-11-28。本文件把两条护栏钉死：
     ① 参数名不得回退（in_session / my_session，没有 session）；
     ② my_session 只能是**自己**：他人会话的命中，in_context 恒 False。
@@ -58,13 +58,13 @@ def test_search_signature_has_in_session_and_my_session_not_session():
 def test_server_tool_signature_matches():
     from melquiades import server
 
-    params = inspect.signature(server.search_OMNIA).parameters
+    params = inspect.signature(server.omnia_search).parameters
     assert "in_session" in params
     assert "my_session" in params
     # ★ session 仍在签名里，但它是一条**防呆线**（传了就报错），不是兼容别名：
     #   实测过更坏的情形 —— 客户端把不认识的参数静默丢掉，于是「以为限定了一场，
     #   其实搜了全库」，而结果看起来完全正常。
-    out = server.search_OMNIA(query="任意", session="9ec27135")
+    out = server.omnia_search(query="任意", session="9ec27135")
     assert out.startswith("ERROR:"), out[:80]
     assert "in_session" in out and "my_session" in out
 

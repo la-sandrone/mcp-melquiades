@@ -121,7 +121,7 @@ def compile_quote(query: str) -> Pattern[str]:
     if len(needle) < MIN_QUOTE_CHARS:
         raise ValueError(
             f"query 归一后只有 {len(needle)} 个有效字符（至少 {MIN_QUOTE_CHARS}）；"
-            "太短会命中全库。请给一段原话，或改用 search_OMNIA 走语义路。"
+            "太短会命中全库。请给一段原话，或改用 omnia_search 走语义路。"
         )
     body = _JUNK_GAP.join(re.escape(ch) for ch in needle)
     return re.compile(body, re.UNICODE)
@@ -189,7 +189,7 @@ def _parse_line(line: str) -> tuple[Optional[int], str]:
 
 @dataclass
 class QuoteHit:
-    """一条原话命中。字段刻意扁平 —— 它要直接喂给 archive_fetch / message_context。"""
+    """一条原话命中。字段刻意扁平 —— 它要直接喂给 archive_fetch / message_neighbors。"""
 
     path: str
     session_id: str
@@ -254,7 +254,7 @@ def scan_log(
     n_lines = (nl if text.endswith("\n") else nl + 1) if text else 0
 
     # ★ 统一成 dsh_message.session_id 的形态（带 session- 前缀）：
-    #   命中要能原样喂给 in_session / message_context；而 reader 返回的是**裸 uuid**，
+    #   命中要能原样喂给 in_session / message_neighbors；而 reader 返回的是**裸 uuid**，
     #   少一个前缀就会「0 命中」，且看起来像「没这场会话」。
     raw_sid = session_id_from_path(path)
     sid = raw_sid if raw_sid.startswith("session-") else "session-" + raw_sid

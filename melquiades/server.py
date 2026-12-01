@@ -24,13 +24,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-# ───── mcp 1.x / 2.x 兼容：FastMCP 改名（由 tools/mcp2_migrate.py 生成）─────
-# mcp 2.x 把 FastMCP 改名为 MCPServer（构造参数与 .tool()/.run() 均兼容）。
-try:
-    from mcp.server.fastmcp import FastMCP  # mcp 1.x
-except ModuleNotFoundError:  # mcp 2.x
-    from mcp.server.mcpserver import MCPServer as FastMCP
-# ───── 兼容层结束 ─────
+from melquiades.strict_server import StrictServer, stdio_server
 
 from melquiades.config import Config, default_config_path
 from melquiades.dbcore import MariaDB
@@ -52,6 +46,10 @@ from melquiades.harvest.scheduler import HarvestScheduler, spawn_fire_and_forget
 from melquiades.harvest.store import HarvestStore
 
 logger = logging.getLogger(__name__)
+
+# ── 严格参数层（C 语言式）：未知键在协议层就拒，缺参数回用法卡 ──
+# 必须在 @mcp.tool 装饰器执行**之前**打补丁（参数模型在装饰时生成）。
+from melquiades import strict  # noqa: E402  —— 仅用于 usage card 的兄弟工具列举
 
 # ── 全局状态（main 初始化）──
 _cfg: Optional[Config] = None
@@ -88,7 +86,21 @@ def _vocab_and_index():
     return _vocab_cache["vocab"], _vocab_cache["index"]
 _scheduler: Optional[HarvestScheduler] = None
 
-mcp = FastMCP("melquiades")
+#: 语义必填：签名里都有默认值（=0/=""），但"不给就没意义"。StrictServer 拿它渲染
+#: 用法卡，并在调用前把空值拦下来（2026-12-01：原来它们会一路跑到 SQL 层）。
+_REQUIRED = {
+    "draftpad_write": ("content",),
+    "draftpad_amend": ("ids", "text"),
+    "draftpad_find": ("query",),
+    "archive_find": ("query",),
+    "compaction_grep": ("query",),
+    "archive_expand": ("record_id",),
+    "session_grep_quote": ("query",),
+    "omnia_search": ("query",),
+    "message_neighbors": ("guid",),
+}
+
+mcp = StrictServer("melquiades", required=_REQUIRED)
 
 # 列清单一律取自 sqlguard 的唯一真相源（整串白名单匹配，禁止手写副本）
 _DRAFTPAD_COLS = COLS_DRAFTPAD
@@ -156,7 +168,7 @@ def _human_age(created_at: Any) -> str:
         return "（刚刚）"
     if seconds < AGE_MIN_PER_HOUR * AGE_SEC_PER_MIN:
         # ★ 必须有这一档：否则 5~59 分钟会落进「小时前」分支、算出「0小时前」
-        #   （2026-09-22 活体验证抓到：draftpad_scan 显示「（0小时前）」）
+        #   （2026-09-22 活体验证抓到：draftpad_browse 显示「（0小时前）」）
         return f"（{int(seconds // AGE_SEC_PER_MIN)}分钟前）"
     if seconds < AGE_SEC_PER_DAY:
         return f"（{int(seconds // (AGE_MIN_PER_HOUR * AGE_SEC_PER_MIN))}小时前）"
@@ -330,6 +342,7 @@ def _tag_hints(tags: Optional[list[str]]) -> str:
 
 @mcp.tool(
     description=(
+        "draftpad_write(content:str, tags:list?, key:str?)→ 写入一条笔记到草稿纸（跨对话项目账本）。\n\n"
         "写入一条笔记到草稿纸（跨对话项目账本）。\n\n"
         "参数:\n"
         "  content: 笔记正文（建议原子事实/数字/状态/中间结论）。\n"
@@ -343,7 +356,9 @@ def draftpad_write(content: str, tags: Optional[list[str]] = None,
                    key: Optional[str] = None) -> str:
     assert _cfg is not None and _db is not None
     if not content or not content.strip():
-        return "ERROR: content 不能为空"
+        return strict.card(draftpad_write, missing=["content"],
+                           note="content 必须是**字符串**（按行拼好再传），不是数组/列表。",
+                           hint="一条笔记 = 一个字符串；多段用 \n 连接。")
 
     text = content.strip()[: _cfg.draftpad.content_max_chars]
     tok = tokenize(text)
@@ -381,6 +396,7 @@ def draftpad_write(content: str, tags: Optional[list[str]] = None,
 
 @mcp.tool(
     description=(
+        "draftpad_browse(from_id:int?, width:int?, limit:int?, ascending:bool?)→ 按游标顺序读账本（增量/浏览用，比搜索更省 token）。\n\n"
         "按游标顺序读账本（增量/浏览用，比搜索更省 token）。\n\n"
         "参数:\n"
         "  from_id: 起始 id（省略则从最新往前）。\n"
@@ -389,7 +405,7 @@ def draftpad_write(content: str, tags: Optional[list[str]] = None,
         "  ascending: true=正序(from_id 向后)，false=倒序取最新（默认）。"
     )
 )
-def draftpad_scan(from_id: Optional[int] = None, width: int = 0,
+def draftpad_browse(from_id: Optional[int] = None, width: int = 0,
                   limit: int = 0, ascending: bool = False) -> str:
     assert _cfg is not None and _db is not None
     w = int(width or _cfg.draftpad.scan_default_width)
@@ -421,6 +437,7 @@ def draftpad_scan(from_id: Optional[int] = None, width: int = 0,
 
 @mcp.tool(
     description=(
+        "draftpad_amend(ids:any, text:str)→ 批量追加修订（**不改原文**，在末尾追加指针段）—— 本项目的主力修订法。\n\n"
         "批量追加修订（**不改原文**，在末尾追加指针段）—— 本项目的主力修订法。\n\n"
         "参数:\n"
         "  ids:      要标注的记录 id 列表（逗号分隔或数组）。\n"
@@ -432,7 +449,9 @@ def draftpad_scan(from_id: Optional[int] = None, width: int = 0,
 def draftpad_amend(ids: Any, text: str) -> str:
     assert _db is not None
     if not text or not text.strip():
-        return "ERROR: text 不能为空"
+        return strict.card(draftpad_amend, missing=["text"],
+                           note="text 是被追加的修订段（字符串）。",
+                           hint="先用 draftpad_browse 或 draftpad_find 拿到 id 列表，再 amend。")
     if isinstance(ids, str):
         id_list = [int(x) for x in ids.replace("，", ",").split(",") if x.strip()]
     elif isinstance(ids, (list, tuple)):
@@ -440,7 +459,9 @@ def draftpad_amend(ids: Any, text: str) -> str:
     else:
         id_list = [int(ids)]
     if not id_list:
-        return "ERROR: ids 为空"
+        return strict.card(draftpad_amend, missing=["ids"],
+                           note="ids 可以是逗号分隔字符串或数组，不能为空。",
+                           hint="先用 draftpad_find / draftpad_browse 定位到具体 id。")
 
     marker = "\n\n──────\n" + text.strip()
     affected = 0
@@ -466,6 +487,7 @@ def draftpad_amend(ids: Any, text: str) -> str:
 
 @mcp.tool(
     description=(
+        "draftpad_find(query:str?, mode:str?, scope:str?, bucket:str?, tags:list?, limit:int?, condition:str?, condition_params:list?, rerank:bool?…)→ 多路检索（草稿纸 / 压缩档案）。\n\n"
         "多路检索（草稿纸 / 压缩档案）。\n\n"
         "参数:\n"
         "  query: 查询串。**多线索用空格分隔**（如 \"激光 地月 通信 时延\"）——\n"
@@ -550,6 +572,7 @@ def draftpad_find(query: str = "", mode: str = MODE_AUTO,
 
 @mcp.tool(
     description=(
+        "draftpad_tags(limit:int?)→ 枚举账本里用过的所有标签（含出现次数）—— 让 tags 真正可用。\n\n"
         "枚举账本里用过的所有标签（含出现次数）—— 让 tags 真正可用。\n\n"
         "参数: limit: 最多返回几个（默认 100）。"
     )
@@ -595,7 +618,7 @@ def _archive_find_impl(query: str, mode: str, limit: int, condition: str,
         res,
         "⚠ 摘要是**整场累计**梗概（同一会话各段摘要高度同构，实测相似度差 0.009）"
         "—— 它能回答「要不要展开这场会话」，**不能回答「是哪一段」**。"
-        "定位某段请用 archive_list(session=) + archive_grep(session=)。"
+        "定位某段请用 archive_list(session=) + compaction_grep(session=)。"
         "提示: 用 archive_expand(record_id) 取摘要全文与遮蔽 seq 指针；"
         "再以 archive_fetch(record_id, seq) 回查原文（摘要是有损的，别只读摘要作答）",
         kind="compaction")
@@ -603,6 +626,7 @@ def _archive_find_impl(query: str, mode: str, limit: int, condition: str,
 
 @mcp.tool(
     description=(
+        "archive_find(query:str?, mode:str?, limit:int?, condition:str?, condition_params:list?, session:str?, rerank:bool?, expand:bool?)→ 检索 DSH 压缩档案（上下文被压缩时产生的摘要）。\n\n"
         "检索 DSH 压缩档案（上下文被压缩时产生的摘要）。\n\n"
         "用途: 找回'刚被压掉/之前聊过'的内容。\n"
         "参数: query / mode / limit / condition / rerank / expand —— 同 draftpad_find；\n"
@@ -663,7 +687,7 @@ def archive_find(query: str = "", mode: str = MODE_AUTO, limit: int = 0,
 
 
 # ──────────────────────────────────────────────
-# 原话/引文检索（scan_quote）—— 字符级，不经分词与排序
+# 原话/引文检索（session_grep_quote）—— 字符级，不经分词与排序
 # ──────────────────────────────────────────────
 
 def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
@@ -693,19 +717,20 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
 
 @mcp.tool(
     description=(
+        "session_grep_quote(query:str?, session:str?, limit:int?, per_session:int?, max_files:int?, my_session:str?)→ 按**原话**在会话原文里搜 —— 字符级子串，不经分词、不经排序、不查检索库。\n\n"
         "按**原话**在会话原文里搜 —— 字符级子串，不经分词、不经排序、不查检索库。\n\n"
         "★ 什么时候用它: 用户给的是**一整句引文**——带引号、带标点、或者「他之前说过…」"
         "这种回忆。这类查询在排序路上是结构性劣势，实测：整句切成 14 个 token ⇒"
         "全文命中 27,158 条（占库 9.2%）⇒ 目标排第 221 名，而每路只取 limit(5) 条"
         "⇒ **永远进不了候选池**。同一句话走本工具：全库 255 文件 / 1.7 GB 原文 /"
         "约 5 秒 / 命中 3 场会话。\n\n"
-        "★ 什么时候别用它: 只有两三个词的**概念查询**（那是 search_OMNIA）；"
+        "★ 什么时候别用它: 只有两三个词的**概念查询**（那是 omnia_search）；"
         "要摘要（archive_find）；要压缩点定位（archive_list）。\n\n"
-        "★ 与 archive_grep 的分工（重要，别搞混）:\n"
-        "  · archive_grep —— 只在**压缩遮蔽区**里搜，域通常只有全场的 10~30%；\n"
-        "  · scan_quote   —— 扫**整份会话日志**。压缩只影响上下文窗口、**不删文件**，"
+        "★ 与 compaction_grep 的分工（重要，别搞混）:\n"
+        "  · compaction_grep —— 只在**压缩遮蔽区**里搜，域通常只有全场的 10~30%；\n"
+        "  · session_grep_quote   —— 扫**整份会话日志**。压缩只影响上下文窗口、**不删文件**，"
         "已压缩段的原文照样扫得到，未压缩的尾部更是只有它能扫。\n"
-        "「在 session-X 里搜这句话」的正确工具是它，不是 archive_grep。\n\n"
+        "「在 session-X 里搜这句话」的正确工具是它，不是 compaction_grep。\n\n"
         "参数:\n"
         "  query:       要找的原话。**标点无关**（逗号/空格/引号/全半角都不影响），"
         "归一后须 ≥ 4 个有效字符，否则整个调用 ERROR —— 太短会命中全库。\n"
@@ -717,14 +742,14 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
         "  max_files:   只扫最近的 N 个文件（0 = 全部），用于快速试探。\n"
         "  my_session:  你自己是哪一场（可不传）。传了它就把本场的命中**排到最后**并"
         "标注「（本场）」—— 你自己刚写的那些，通常不是你正在找的东西。\n\n"
-        "返回: 按会话分组，每场标出**有没有压缩档案**（没有就说明 archive_grep 必然"
+        "返回: 按会话分组，每场标出**有没有压缩档案**（没有就说明 compaction_grep 必然"
         "搜不到它）；每条给 seq + 事件类型 + 原文片段。取全文用 archive_fetch /"
-        "message_context。\n\n"
+        "message_neighbors。\n\n"
         "能力边界: 只扫**当前 live domus**（cfg.dsh_home/sessions），不扫旧 domus 与"
         "backups/（导出副本，扫了会制造两份真相）。"
     )
 )
-def scan_quote(query: str = "", session: str = "", limit: int = 12,
+def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
                per_session: int = 3, max_files: int = 0,
                my_session: str = "") -> str:
     assert _cfg is not None
@@ -732,7 +757,9 @@ def scan_quote(query: str = "", session: str = "", limit: int = 12,
     from melquiades.quote import MIN_QUOTE_CHARS, group_by_session, scan_logs
 
     if not (query or "").strip():
-        return "ERROR: query 不能为空（给一段原话）"
+        return strict.card(session_grep_quote, missing=["query"],
+                           note="query 要一整句**原话**（≥4 个有效字符，标点无关）。",
+                           hint="只有两三个词的概念查询走 omnia_search；引文/整句走本工具。")
 
     logs = discover_session_logs(_cfg.sessions_path)
     if not logs:
@@ -765,7 +792,7 @@ def scan_quote(query: str = "", session: str = "", limit: int = 12,
         errs = ("\n" + "\n".join("  · " + e for e in stats.errors[:5])) if stats.errors else ""
         return (f"未命中（{scope}）{bona}{errs}\n"
                 "⇒ 这是**扫过之后**的没有：标点无关，覆盖全部 live 会话。"
-                "若仍觉得不对，先查是不是记错了字（同音/近形），再用 search_OMNIA 走语义路。")
+                "若仍觉得不对，先查是不是记错了字（同音/近形），再用 omnia_search 走语义路。")
 
     shadow_of: dict[str, str] = {}
     if _db is not None:
@@ -776,11 +803,11 @@ def scan_quote(query: str = "", session: str = "", limit: int = 12,
                     "SELECT id, shadowed_count FROM dsh_compaction "
                     "WHERE dsh_session=? ORDER BY id", (bare,)) or []
                 if not rows:
-                    shadow_of[sid] = "无压缩档案 ⇒ archive_grep 对此场必然 0 命中"
+                    shadow_of[sid] = "无压缩档案 ⇒ compaction_grep 对此场必然 0 命中"
                 else:
                     cover = sum(int(r.get("shadowed_count") or 0) for r in rows)
                     shadow_of[sid] = (f"{len(rows)} 段压缩 / 遮蔽 {cover} 条"
-                                      "（archive_grep 只覆盖这些 seq）")
+                                      "（compaction_grep 只覆盖这些 seq）")
             except Exception:  # noqa: BLE001 —— 标注失败不影响命中本身
                 shadow_of[sid] = "压缩档案状态未知"
 
@@ -803,16 +830,17 @@ def scan_quote(query: str = "", session: str = "", limit: int = 12,
             seq = h.seq if h.seq is not None else "?"
             out.append(f"    seq={seq} {h.ev_type or chr(63)}  {h.snippet[:200]}")
     out.append("\n取原文: archive_fetch(record_id=<该场的段 id>, seq=<上面的 seq>)；"
-               "取上下文: message_context(guid, before, after)。")
+               "取上下文: message_neighbors(guid, before, after)。")
     return "\n".join(out)
 
 
 # ──────────────────────────────────────────────
-# 跨源统一检索（search_OMNIA）
+# 跨源统一检索（omnia_search）
 # ──────────────────────────────────────────────
 
 @mcp.tool(
     description=(
+        "omnia_search(query:str?, limit:int?, sources:str?, modes:str?…)→ 跨源统一检索：草稿纸 + 会话正文 + 压缩摘要（omnia = 全部来源；拉丁 omnia 即「一切」）\n\n"
         "跨源统一检索：一次调用同时搜【草稿纸 + 会话正文 + 压缩摘要】，"
         "每个源按其能力走 向量 + FULLTEXT + LIKE，归一化后融合排序。\n\n"
         "用途: 找『以前在哪儿写过/聊过 X』，而不确定它落在草稿纸、会话记录、\n"
@@ -862,11 +890,11 @@ def scan_quote(query: str = "", session: str = "", limit: int = 12,
         "    失败，需词形还原，属另一件工程。\n"
         "  · **向量路是 HNSW 近似检索**（62.5 万点实测 top-1 命中率 ~92%、top-10 ~100%）。\n"
         "    适合语义召回；**不要用它判重/找「就是这一条」**，那会漏。精确查找走 fulltext/like。\n"
-        "  · 会话正文命中后，用 message_context(guid, before, after) 取该行前后的上下文。\n\n"
+        "  · 会话正文命中后，用 message_neighbors(guid, before, after) 取该行前后的上下文。\n\n"
         "返回: 统一命中列表（源 / 分数 / 命中路 / 片段）+ 检索口径 + 回溯指引。"
     )
 )
-def search_OMNIA(query: str = "", limit: int = 5, sources: str = "",
+def omnia_search(query: str = "", limit: int = 5, sources: str = "",
                  modes: str = "", per_source_limit: int = 0,
                  workspace: str = "", cwd: str = "",
                  in_session: str = "", my_session: str = "",
@@ -914,24 +942,7 @@ def search_OMNIA(query: str = "", limit: int = 5, sources: str = "",
         return f"ERROR: {type(exc).__name__}: {exc}"
 
 
-@mcp.tool(
-    description=(
-        "按 guid 取一条会话正文，并展开它前后的上下文（同一会话、同一代日志）。\n\n"
-        "用途: search_OMNIA 或 draftpad_find 命中「会话正文」后，\n"
-        "      看那一段到底前后说了什么——否则只有片段容易误读。\n\n"
-        "参数:\n"
-        "  guid:     dsh_message.guid（search_OMNIA 的命中里带；64 位十六进制）。\n"
-        "  before:   往前取多少条（默认 3，上限 30）。\n"
-        "  after:    往后取多少条（默认 3，上限 30）。\n"
-        "  max_chars: 每条正文截断字符数（默认 1200，上限 8000）。\n\n"
-        "说明:\n"
-        "  · 按 line_no（解压后物理行号）取相邻，同会话同 source_gens 内。\n"
-        "  · 目标行以 ▶ 标记；正文里的换行压成空格以便阅读。\n"
-        "  · 这是**只读快照**：DSH 仍在追加的会话，最新几条可能还没抄进来\n"
-        "    （抄录器 60 秒一轮，本场会话通常延迟 <1 分钟）。"
-    )
-)
-def _message_context_text(db, guid: str = "", before: int = 3, after: int = 3,
+def _message_neighbors_text(db, guid: str = "", before: int = 3, after: int = 3,
                           max_chars: int = 1200) -> str:
     """按 guid 取一条会话正文并展开前后 N 条。**纯逻辑，db 由调用方给**。
 
@@ -942,7 +953,7 @@ def _message_context_text(db, guid: str = "", before: int = 3, after: int = 3,
     """
     guid = (guid or "").strip()
     if not guid:
-        return "需要 guid（search_OMNIA 的「会话正文」命中里带）"
+        return "需要 guid（omnia_search 的「会话正文」命中里带）"
     try:
         head = db.query_one(
             "SELECT session_id, source_gens, line_no, ev_type, kind, role, ev_time "
@@ -1015,11 +1026,12 @@ def _message_context_text(db, guid: str = "", before: int = 3, after: int = 3,
 
 @mcp.tool(
     description=(
+        "message_neighbors(guid:str?, before:int?, after:int?)→ 按 guid 取**一条**会话正文，并把前后各 N 条一起展开（看「这句话当时在讨论什么」）\n\n"
         "按 guid 取一条会话正文，并展开它前后的上下文（同一会话、同一代日志）。\n\n"
-        "用途: search_OMNIA 或 draftpad_find 命中「会话正文」后，\n"
+        "用途: omnia_search 或 draftpad_find 命中「会话正文」后，\n"
         "      看那一段到底前后说了什么——否则只有片段容易误读。\n\n"
         "参数:\n"
-        "  guid:     dsh_message.guid（search_OMNIA 的命中里带；64 位十六进制）。\n"
+        "  guid:     dsh_message.guid（omnia_search 的命中里带；64 位十六进制）。\n"
         "  before:   往前取多少条（默认 3，上限 30）。\n"
         "  after:    往后取多少条（默认 3，上限 30）。\n"
         "  max_chars: 每条正文截断字符数（默认 1200，上限 8000）。\n\n"
@@ -1030,19 +1042,20 @@ def _message_context_text(db, guid: str = "", before: int = 3, after: int = 3,
         "    （抄录器 60 秒一轮，本场会话通常延迟 <1 分钟）。"
     )
 )
-def message_context(guid: str = "", before: int = 3, after: int = 3,
+def message_neighbors(guid: str = "", before: int = 3, after: int = 3,
                     max_chars: int = 1200) -> str:
-    """MCP 工具壳：把 MCP 自己的连接交给 `_message_context_text`。
+    """MCP 工具壳：把 MCP 自己的连接交给 `_message_neighbors_text`。
 
     HTTP 桥走同一个实现，但传它自己的连接（见 omnibus_http.do_context）——
     两边各用各的连接，零竞态。
     """
     assert _db is not None
-    return _message_context_text(_db, guid, before, after, max_chars)
+    return _message_neighbors_text(_db, guid, before, after, max_chars)
 
 
 @mcp.tool(
     description=(
+        "archive_expand(record_id:int, with_excerpts:bool?)→ 展开一条压缩档案：返回摘要全文 + 遮蔽 seq 指针 + 防漏网层（可选）。\n\n"
         "展开一条压缩档案：返回摘要全文 + 遮蔽 seq 指针 + 防漏网层（可选）。\n\n"
         "参数: record_id(必填); with_excerpts(true=附带 L3 防漏网层，较长)\n"
         "返回: 摘要（标注有损）+ 被遮蔽的事件 seq 列表（可据此在原会话日志里回查原文）。"
@@ -1093,12 +1106,13 @@ def archive_expand(record_id: int, with_excerpts: bool = False) -> str:
             # 更早批次的事件在 seq_index 里不可见（由 L2 的 seq 指针承担回查职责）。
             out.append("## L3 防漏网层：本条未抽到"
                        "（被遮蔽事件不在收割批次内，seq_index 不可见）"
-                       " —— 回查原文请用 archive_grep / archive_fetch 按 seq 取")
+                       " —— 回查原文请用 compaction_grep / archive_fetch 按 seq 取")
     return "\n".join(out)
 
 
 @mcp.tool(
     description=(
+        "archive_fetch(record_id:int, seq:int?, guid:str?, max_chars:int?)→ 取回被遮蔽事件的原文 —— 压缩档案闭环的最后一步。**seq 与 guid 两种入口都行**。\n\n"
         "取回被遮蔽事件的原文 —— 压缩档案闭环的最后一步。**seq 与 guid 两种入口都行**。\n\n"
         "闭环: archive_find(找压缩点) → archive_expand(拿指针) → **archive_fetch(取原文)**\n"
         "摘要是有损的（约 35:1），所以定位到压缩点后**必须**回到原文核对。\n\n"
@@ -1221,10 +1235,11 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
 
 @mcp.tool(
     description=(
+        "compaction_grep(record_id:int?, query:str?, limit:int?, session:str?)→ 在**压缩遮蔽区**里按关键词搜原文 —— 补上「定位到具体 seq」这一环。\n\n"
         "在**压缩遮蔽区**里按关键词搜原文 —— 补上「定位到具体 seq」这一环。\n\n"
         "★ 先说边界（2026-11-28 血的教训）：本工具的检索域**只有被压缩掉的那些 seq**，\n"
         "  通常只占全场的 10~30%。未压缩的尾部、压缩点之间的内容**它看不到**，\n"
-        "  而返回的仍是「未命中」——两者必须分清。要找**会话全文**请用 scan_quote\n"
+        "  而返回的仍是「未命中」——两者必须分清。要找**会话全文**请用 session_grep_quote\n"
         "  （字符级、标点无关、覆盖整份日志）。未命中的返回里现在会带覆盖率诊断。\n\n"
         "两种用法（**至少给一个**）:\n"
         "  · record_id —— 只搜**这一段**（窄、快）；\n"
@@ -1245,7 +1260,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         "★ 未命中时还会列出本会话的其他段（id/turn/遮蔽数）：避免「换一段就是答案」而不知道。"
     )
 )
-def archive_grep(record_id: int = 0, query: str = "", limit: int = 5,
+def compaction_grep(record_id: int = 0, query: str = "", limit: int = 5,
                  session: str = "") -> str:
     assert _db is not None
     from melquiades.harvest.extract import event_full_text
@@ -1254,7 +1269,9 @@ def archive_grep(record_id: int = 0, query: str = "", limit: int = 5,
 
     kws = split_keywords(query)
     if not kws:
-        return "ERROR: query 不能为空"
+        return strict.card(compaction_grep, missing=["query"],
+                           note="query 是关键词（中文切成 bigram），不能为空。",
+                           hint="先 archive_list(session=…) 看有哪些段，再指定 record_id；不确定段就传 session。")
 
     sid = ""
     if session:
@@ -1326,7 +1343,7 @@ def archive_grep(record_id: int = 0, query: str = "", limit: int = 5,
              if sid else f"档案 id={record_id} 遮蔽 {len(allowed)} 条")
 
     # ── 覆盖率诊断（2026-11-28：这一行缺失导致过一次「假否定」）──
-    #   实测事故：用户让「在 session-X 里搜这句话」，archive_grep 返回 0 命中并提示
+    #   实测事故：用户让「在 session-X 里搜这句话」，compaction_grep 返回 0 命中并提示
     #   「先换词族」，于是连换三个词族、全部命中无关内容，最后靠解压日志 grep 才找到。
     #   真相是目标在**未压缩的尾部**（seq 4278/4282），而档案只覆盖 548/4708 条 = 11.6%。
     #   「548 条」写在消息里但读起来像「整场 548 条」—— 数字对、含义错。
@@ -1344,7 +1361,7 @@ def archive_grep(record_id: int = 0, query: str = "", limit: int = 5,
         out = [f"未命中（{scope} 中，没有同时含 {kws} 的事件）", cover_line]
         if cover_pct < 99.0:
             out.append("⇒ 这个「没有」只覆盖上面那部分。要搜**会话全文**（含未压缩部分）"
-                       "用 scan_quote(session=…, query=…)：字符级、标点无关、覆盖整份日志。")
+                       "用 session_grep_quote(session=…, query=…)：字符级、标点无关、覆盖整份日志。")
         out.append("⇒ 只想看这场有几段压缩、各盖了哪些 seq：archive_list(session=…)。")
         if not sid:
             sib = _db.query(
@@ -1358,7 +1375,7 @@ def archive_grep(record_id: int = 0, query: str = "", limit: int = 5,
                 out.append(f"⚠ 本会话共 {len(sib)} 段 —— 你只搜了其中 1 段。"
                            f"其他段: {others}")
                 out.append("⇒ 这次「未命中」**只代表这一段没有**，不代表整场会话没有。"
-                           "改用 archive_grep(session=...) 可一次搜全段。")
+                           "改用 compaction_grep(session=...) 可一次搜全段。")
         out.append("提示（**最后**才考虑）：确认这句话确实在已压缩段里之后，再换词族"
                    "（口头词「维护标记」≡ 书面「升级窗口/maintenance」）。"
                    "⚠ 覆盖率不满 100% 时，0 命中多半是**没扫到**，不是词不同。")
@@ -1410,8 +1427,9 @@ def _resolve_session(raw: str) -> tuple[str, str]:
 
 @mcp.tool(
     description=(
+        "archive_list(session:str?, limit:int?)→ 按会话列出**所有压缩段** —— 回答「这场会话被压过几次、每段盖了哪些 seq」。\n\n"
         "按会话列出**所有压缩段** —— 回答「这场会话被压过几次、每段盖了哪些 seq」。\n\n"
-        "为什么需要它（DESIGN #34）：一个会话通常 3~4 段、最多 12 段；而 archive_grep 是单段接口、\n"
+        "为什么需要它（DESIGN #34）：一个会话通常 3~4 段、最多 12 段；而 compaction_grep 是单段接口、\n"
         "archive_find 只给摘要排序（同会话各段摘要高度同构，实测相似度只差 0.009，排不出谁是哪段）。\n"
         "⚠ 不给「列举」这一层，调用方永远不知道自己只搜了其中一段 —— 那正是\n"
         "「未命中被读成整场没有」的上游病根。\n\n"
@@ -1450,13 +1468,14 @@ def archive_list(session: str = "", limit: int = 20) -> str:
                    f" | {r.get('shadowed_count')} | seq {span}"
                    f" | surface {r.get('shadowed_range_start')}..{r.get('shadowed_range_end')}"
                    f" | {head}")
-    out.append("\n下一步: archive_grep(session=%r, query=...) 一次搜全部段；"
+    out.append("\n下一步: compaction_grep(session=%r, query=...) 一次搜全部段；"
                "命中后用 archive_fetch(<段 id>, seq) 取全文。" % session)
     return "\n".join(out)
 
 
 @mcp.tool(
     description=(
+        "archive_status(logs:int?)→ 压缩档案与收割器状态：游标数、档案条数、最近收割运行记录。\n\n"
         "压缩档案与收割器状态：游标数、档案条数、最近收割运行记录。\n\n"
         "用于确认'收割是否在正常工作'（不静默降级）。"
     )
@@ -1674,8 +1693,14 @@ def main() -> None:
     _start_triggers()
     _start_http_bridge()
 
+    async def _serve() -> None:
+        async with stdio_server() as (read, write):
+            await mcp.run(read, write, mcp.create_initialization_options())
+
+    import asyncio
+
     try:
-        mcp.run()
+        asyncio.run(_serve())
     finally:
         _stop_http_bridge()
         if _scheduler is not None:

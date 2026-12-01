@@ -5,6 +5,83 @@
 
 ---
 
+## 2026-12-01 — 工具面严格化：首行带签名、未知参数在协议层就拒、缺参数回用法卡
+
+### 起因（两场真实事故，同一个病根）
+
+1. `archive_grep({pattern: "零长度黑条"})` —— 未知键被 MCP SDK **静默丢弃**
+   （SDK 的 `ArgModelBase` 默认 `extra='ignore'`），函数拿空 query 继续跑，
+   回了一句"query 不能为空"。模型读到的是**业务错误**，不是"你参数名写错了"。
+2. `search_docs({tags: [...]})`（memoria）—— `tags` 是**字符串**不是数组；
+   第一次漏传 tags 时**成功返回了无关结果**，模型据此断言"KB 里没有原神剧情库"——假否定。
+
+更上游的一层：PTC 呈现下模型**看不到 inputSchema**，只看得到描述首行（按需加载目录
+也只取首行 ≤160 字符）。参数面全靠"记"，记错没人纠。
+
+### 改了什么
+
+- **新增 `melquiades/strict.py`**
+  · `harden_schema()`：把 SDK 的 `ArgModelBase` 打成 `extra='forbid'` ⇒ 生成的
+    inputSchema 带 `additionalProperties: false` ⇒ 写错参数名**在调用前**就被拒。
+    必须在 `@mcp.tool` 装饰器执行前调用（参数模型在装饰时生成）。
+  · `card(fn, missing=…, note=…, hint=…)`：用法卡渲染器。签名与参数表**从 inspect 现场推导**，
+    不手写、不会漂；末尾自动列本 server 的其他工具（"你要的可能就是它们"）。
+- **14 个工具**（原 15 个）全部：描述首行改成 `名字(签名)→ 一句话`（≤160 字符）；
+  叠上 `@strict.register` 以便兄弟工具列举。
+- **5 处极简错误换成用法卡**：`draftpad_write(content)` / `draftpad_amend(text|ids)` /
+  `scan_quote(query)` / `archive_grep(query)`。
+- **撤掉 `_message_context_text` 的工具注册**：它是内部纯逻辑（第一个参数是 `db`），
+  暴露给模型等于要求模型传一个它拿不到的连接对象。公共入口 `message_context` 不动。
+- **新增 `tests/test_tool_descriptions.py`**（4 条）：首行带签名且 ≤160、参数 schema 闭合、
+  内部辅助不暴露、每个工具都登记过。让这四条靠测试守住，不靠"记得"。
+
+### 为什么不选另外两条路
+
+- **给 SDK 的 error 加包装**：做不到。`model_dump_one_level()` 只遍历 `model_fields`，
+  未知键在验证阶段就被丢掉了，**根本到不了工具函数**——所以只能从 schema 层关。
+- **每个工具手写一份 usage 字符串**：会漂。签名的唯一真相是 `inspect.signature(fn)`，
+  卡里直接渲染它；首行的一致性由测试守。
+
+---
+
+## 2026-12-01（下午）— 弃用 FastMCP，改自建 StrictServer
+
+### 为什么
+
+FastMCP 在调用函数前完成校验，且没有"校验失败返回什么"的钩子，于是模型看到的是：
+
+```
+1 validation error for archive_grepArguments
+bogus
+  Extra inputs are not permitted [type=extra_forbidden, ...]
+    For further information visit https://errors.pydantic.dev/2.13/v/extra_forbidden
+```
+
+**它不知道正确用法是什么**，而这正是它唯一需要的信息。
+
+### 改了什么
+
+- **新增 `melquiades/strict_server.py`**：保留 `@mcp.tool(description=...)` 写法，
+  自己握 `list_tools`/`call_tool`：schema 由签名生成；调用前校验未知键/缺必填/空串/类型；
+  错误渲染成**用法卡**（完整用法 + 参数表 + 兄弟工具）。
+- **`_REQUIRED` 语义必填表**：本 server 的参数为了兼容性好都写了默认值
+  （`query=""`、`limit=5`），`inspect.signature` 判不出必填 ⇒ 用表显式声明。
+  例：`archive_grep(query="")` 以前会一路跑到 SQL 层返回"未命中"，现在直接回用法卡。
+  注意 `archive_fetch` **不在表里**（record_id / guid 二选一，标必填会误伤 guid 路径）。
+- 入口 `mcp.run()` → `stdio_server()` 循环（HTTP bridge 与 scheduler 的启动/收尾不变）。
+- `strict.py` 保留（用法卡仍用它列举兄弟工具），但 `harden_schema()` 不再需要
+  —— 参数模型不再经过 SDK。
+
+### 实测（真 stdio 握手，不是进程内单测）
+
+| 调用 | 改前 | 改后 |
+|---|---|---|
+| `archive_grep({})` | 空 query 一路跑到 SQL，返回"未命中" | **用法卡**（缺少 query） |
+| `archive_grep({query:""})` | 同上 | **用法卡** |
+| `archive_grep({query:"x", bogus:1})` | pydantic `extra_forbidden` | **用法卡**（多余 bogus） |
+
+---
+
 ## 2026-11-28 — 原话/引文路（`scan_quote`）+ 检索域改用 `in_session` / `my_session`
 
 ### 起因

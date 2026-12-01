@@ -115,7 +115,7 @@
 | 工具 | 替代掉的裸 SQL 样板 | 说明 |
 |---|---|---|
 | `draftpad_write(content, tags?, key?)` | `INSERT ... (session_id,note_key,content,tags,model_name) VALUES (%s,…)`（实测有 **5 种列清单变体**） | 写入；`key` 给定时走 UPSERT（**话题槽**） |
-| `draftpad_scan(from_id?, width?, limit?)` | `SELECT id, LEFT(content,400) ... WHERE ... deleted_at IS NULL AND id >= N ORDER BY id` | 顺序/增量读；默认过滤软删 + 前缀截断 |
+| `draftpad_browse(from_id?, width?, limit?)` | `SELECT id, LEFT(content,400) ... WHERE ... deleted_at IS NULL AND id >= N ORDER BY id` | 顺序/增量读；默认过滤软删 + 前缀截断 |
 | `draftpad_amend(ids, text)` | `UPDATE ... SET content=CONCAT(content,'\n\n────\n【…】') WHERE id IN (…)` | 批量追加修订；**事务包裹** |
 | `draftpad_find(query, mode?, condition?)` | `WHERE content LIKE '%xx%'`（169 次） | 默认 FULLTEXT+向量；**`condition` 原样透传**给数值探针（见 §5.3） |
 | `draftpad_tags()` | 无（所以沉睡） | 枚举 tags —— **让 `tags` 列活过来** |
@@ -641,7 +641,7 @@ catalog 已 62 个类型），黑名单会让新类型**默认自己漏进来**�
 
 - [ ] `config.yaml` 增 `search.messages_ev_types`（白名单）与 `inbox` 三态默认值
 - [ ] `omnibus.py` 的 `SOURCE_SPECS['messages']['where']` 改为按白名单 + `inbox` 参数拼接
-- [ ] 桥 `/search` 与 `search_OMNIA` 各加 `inbox` 参数，并回显生效值
+- [ ] 桥 `/search` 与 `omnia_search` 各加 `inbox` 参数，并回显生效值
 - [ ] 升级适配：把「目录差集」脚本化（挂在 `melquiades status` 或独立 CLI）
 
 ---
@@ -676,7 +676,7 @@ catalog 已 62 个类型），黑名单会让新类型**默认自己漏进来**�
 
 #### schema 要改两处（含一条**半错**的既有建议）
 
-- `search_OMNIA`：描述里**一个字都没讲查询该怎么写**（参数/边界/HNSW 纪律都写了）。
+- `omnia_search`：描述里**一个字都没讲查询该怎么写**（参数/边界/HNSW 纪律都写了）。
   补「查询写法」段：用关键词不用问句；**一个主题一次调用**；关键词 2–4 字；
   找原话时反过来整句贴（LIKE 才是精确那条）；放宽顺序。
 - `draftpad_find`：现有「**多线索用空格分隔**」对 clue 路正确、对 bigram 全文路**必死**
@@ -696,9 +696,9 @@ catalog 已 62 个类型），黑名单会让新类型**默认自己漏进来**�
 
 - [ ] `config.yaml` 增 `search.stopwords`（含「不放指代词」的注释说明）
 - [ ] `tokenizer.build_cjk_boolean` 加切块 + 块内 bigram + 空块兜底
-- [ ] `server.py` 改 `search_OMNIA` / `draftpad_find` 描述（按 mode 分治）
+- [ ] `server.py` 改 `omnia_search` / `draftpad_find` 描述（按 mode 分治）
 - [ ] `omnibus.format_hits` 的 `if not hits` 分支输出诊断 + 下一步
-- [ ] 修 `search_OMNIA` 描述里的过期事实（见下条 #12）
+- [ ] 修 `omnia_search` 描述里的过期事实（见下条 #12）
 
 ---
 
@@ -715,7 +715,7 @@ catalog 已 62 个类型），黑名单会让新类型**默认自己漏进来**�
 
 - `omnibus.py` `SOURCE_SPECS` 注释：「dsh_message 没有 embedding 列：补向量是 14 万行的大工程」
 - `omnibus.py` `search()` 的 notes：「会话正文无向量列（未做 embedding）」
-- `server.py` `search_OMNIA` 描述：「会话正文（dsh_message）**没有向量列**」
+- `server.py` `omnia_search` 描述：「会话正文（dsh_message）**没有向量列**」
 
 新口径：**列存在、已嵌 16.5%、缺 VECTOR 索引**（无索引即全表暴力扫 20.6 万×1024 维）。
 
@@ -779,7 +779,7 @@ catalog 已 62 个类型），黑名单会让新类型**默认自己漏进来**�
 #### 待实施清单
 
 - [ ] 建 `dsh_session_meta` + 收割 projcache / workspace.json（含 session_id 前缀归一）
-- [ ] 桥与 `search_OMNIA` 加 `workspace` 三态参数，回显生效值
+- [ ] 桥与 `omnia_search` 加 `workspace` 三态参数，回显生效值
 - [ ] `omnibus.search()` 三路异常写进 `stats.degraded_routes`，`format_hits` 与 UI 显示
 - [ ] 递补逻辑：去重后 distinct < limit ⇒ 加深 `per_route_n` 二次取数
 - [ ] `dsh_compaction.dsh_session` 与 `dsh_message.session_id` 的格式归一（防第二次「数据巴别塔」）
@@ -922,7 +922,7 @@ def iter_chunks(text):
 | 22 | `embedded` 标记可靠性 | **先测**（schema 注释记着 29/103 行零向量既没被 `!=` 排除也没被 `=` 找到，断点靠它不可靠就是断点失效） |
 | 23 | `innodb_ft_min_token_size` | **离线改**（改 my.ini + 重启，`SET GLOBAL` 静默不生效），与本次手术同窗口 |
 | 24 | 命中头显示 | **完整 64 位 guid**（与后端「messages 输出完整 guid」的设计意图对齐） |
-| 25 | `_message_context_text` 抬头缺工作区/标题 | 加**探测装置**（能查到会话元信息的接口），抬头一并带上 |
+| 25 | `_message_neighbors_text` 抬头缺工作区/标题 | 加**探测装置**（能查到会话元信息的接口），抬头一并带上 |
 | 26 | 返回侧诊断的判据 | 按文献与实践（见下），**不要自创阈值** |
 
 #### #18 的实现要点
@@ -1049,7 +1049,7 @@ def iter_chunks(text):
 |---|---|---|
 | #15 工作区 | 新增 `melquiades/session_meta.py`（`SessionMetaIndex`）：`workspace.json` 全量加载（16 KB/个 home，映射 170 会话 / 3 ms），标题**懒加载 + LRU**（单文件最大 1.8 MB，实测 4–22 ms）。`omnibus.search()` 增 `workspace_mode`（off/boost/filter）+ `current_cwd`；`boost` 为乘性 ×1.25（乘性不改变分数分布形状，加性会让低分项永远追不上） | 实测 boost：冰质星球结果从第 3 → 第 2 并多挤进一条（4 条加权）；filter：20 → 14 条（无工作区信息的保留） |
 | #24 完整 guid | `client.js` 去掉 `slice(0,16)`，改渲染完整 64 位 + mono 样式 + `word-break` | `node --check` 通过 |
-| #25 抬头带工作区/标题 | `server._message_context_text` 抬头改为 `工作区 › 标题 · session-xxx · 目标 Lxxxx` | 实测：「会话 冰质星球与是啊，吃什么 › 设定落实（77） · session-35e1830e-… · 目标 L2899」 |
+| #25 抬头带工作区/标题 | `server._message_neighbors_text` 抬头改为 `工作区 › 标题 · session-xxx · 目标 Lxxxx` | 实测：「会话 冰质星球与是啊，吃什么 › 设定落实（77） · session-35e1830e-… · 目标 L2899」 |
 
 #### 两处踩坑（记下来免得重犯）
 
@@ -1063,7 +1063,7 @@ def iter_chunks(text):
 
 - `tiered`（分层展示）：需要 UI 分组，属呈现层，暂缓。
 - #17 去重后递补：当前仍是「去重后全给」，下限保证未实现。
-- `search_OMNIA` 的 schema 文案（查询写法 / 过期事实）尚未改。
+- `omnia_search` 的 schema 文案（查询写法 / 过期事实）尚未改。
 
 #### 生效条件
 
@@ -1117,7 +1117,7 @@ run_once 结果: trigger=manual files_seen=0 errors=['harvest blocked by mainten
 | # | 问题 | 决定 |
 |---|---|---|
 | 32 | 检索要不要排除「还在上下文窗口里」的内容 | **要**。传 `session` 才启用；默认 `demote`（后置、不删），可选 `mark` / `exclude`（带回退护栏） |
-| 33 | `archive_grep` 的检索域是「段」还是「会话」 | **都支持**；给 `session` 就跨段并查并标注 `[段 N]`；**未命中必须列兄弟段**并声明「只代表这一段没有」 |
+| 33 | `compaction_grep` 的检索域是「段」还是「会话」 | **都支持**；给 `session` 就跨段并查并标注 `[段 N]`；**未命中必须列兄弟段**并声明「只代表这一段没有」 |
 | 34 | 调用方怎么知道一场会话有几段 | 新增 `archive_list(session=)`：id / turn / 遮蔽数 / **真实 seq 跨度** / 摘要首句 |
 | 35 | 摘要能不能用来定位「是哪一段」 | **不能**。摘要是整场累计梗概；只回答「要不要展开这场会话」 |
 
@@ -1159,33 +1159,33 @@ MCP 是常驻进程，**没有** per-session 变量；system prompt 由 preset �
 
 > 触发场景：一次真实失效——用户让「在 session-X 里搜这句话，读读附近的讨论」，
 > 四个查询全落空，最后靠 `zstd -dc | grep` 才找到。真相是目标在**未压缩的尾部**，
-> 而 `archive_grep` 只覆盖压缩遮蔽区（11.6%），且「0 命中」被提示成「词不对」。
+> 而 `compaction_grep` 只覆盖压缩遮蔽区（11.6%），且「0 命中」被提示成「词不对」。
 > 案例与数字：CHANGELOG 2026-11-28；判据测试：`tests/test_quote.py`、`tests/test_in_context.py`。
 
 | # | 问题 | 决定 |
 |---|---|---|
-| 36 | 「给一整句原话」该走哪条路 | **新增字符级扫描路（`scan_quote`）**，不经过分词与排序。判据：含引号/含标点/长度 ≥ 8 汉字 ⇒ 走它。理由：排序路对整句是结构性劣势（27,158 候选、目标第 221 名、每路 limit=5 ⇒ 恒不可达），而子串扫描全库 5.2 秒、指定会话 57 ms。 |
+| 36 | 「给一整句原话」该走哪条路 | **新增字符级扫描路（`session_grep_quote`）**，不经过分词与排序。判据：含引号/含标点/长度 ≥ 8 汉字 ⇒ 走它。理由：排序路对整句是结构性劣势（27,158 候选、目标第 221 名、每路 limit=5 ⇒ 恒不可达），而子串扫描全库 5.2 秒、指定会话 57 ms。 |
 | 37 | 标点要不要归一 | **归一，但只归一查询**：把查询编译成「字间允许 `[\W_]*`」的正则。反例代价：归一原文要重写 1.7 GB（32 MB/s ⇒ 104 秒）。 |
-| 38 | 检索域参数怎么命名 | `search_OMNIA(session=)` **删除**，改 `in_session`（要找哪一场）+ `my_session`（我是谁）。二者语义正交、名字自解释。理由：同名反义 = 把「要找的东西」标成「我已经有了」并后置，且实测该误用会**静默**发生。<br>★ 同日补：`session` 仍留在签名里，但只作**防呆线**——传了就立刻 ERROR 并指路。实测客户端会把不认识的参数**静默丢弃**，于是「以为限定了一场、其实搜了全库」，而结果看起来完全正常。 |
+| 38 | 检索域参数怎么命名 | `omnia_search(session=)` **删除**，改 `in_session`（要找哪一场）+ `my_session`（我是谁）。二者语义正交、名字自解释。理由：同名反义 = 把「要找的东西」标成「我已经有了」并后置，且实测该误用会**静默**发生。<br>★ 同日补：`session` 仍留在签名里，但只作**防呆线**——传了就立刻 ERROR 并指路。实测客户端会把不认识的参数**静默丢弃**，于是「以为限定了一场、其实搜了全库」，而结果看起来完全正常。 |
 | 39 | 带会话限定时能不能「先取 top-k 再过滤」 | **不能**。`dsh_message_fts` 无 session_id ⇒ 必须 JOIN 主表。实测：限定进 SQL 后目标第 1~2 名，事后过滤则受 limit 截断（5 条）摆布。 |
-| 40 | `archive_grep` 的检索域要不要扩到全场 | **不扩**。它的价值恰是「压缩掉的东西」（原文唯一留存处）；未压缩的东西原文还在会话日志里，直接扫更快更准。**但未命中必须报覆盖率**，否则「域外」会被读成「词不对」。 |
+| 40 | `compaction_grep` 的检索域要不要扩到全场 | **不扩**。它的价值恰是「压缩掉的东西」（原文唯一留存处）；未压缩的东西原文还在会话日志里，直接扫更快更准。**但未命中必须报覆盖率**，否则「域外」会被读成「词不对」。 |
 | 41 | 限定到一场时每路取几条 | **不少于 20**（`IN_SESSION_FETCH_FLOOR`）。理由：域小，多取几乎不花钱；而整句查询在该场内的融合排名是第 7~8 名，`limit=5` 时**永远取不到**。 |
-| 42 | reasoning 块算不算「原文」 | **不算**（用户 2026-11-28 选 A）。`event_full_text` 保持只收 `text` 键；新增 `include_reasoning=False` 开关，**只有 `scan_quote` 取片段时传 True**。理由：并进去等于改原文口径，`archive_fetch` 输出成倍变长，而推理不是档案要陈列的东西。代价：只在推理里出现的内容，`archive_grep`/`archive_fetch` 仍够不到 —— 这是有意的分工，不是遗漏。 |
+| 42 | reasoning 块算不算「原文」 | **不算**（用户 2026-11-28 选 A）。`event_full_text` 保持只收 `text` 键；新增 `include_reasoning=False` 开关，**只有 `session_grep_quote` 取片段时传 True**。理由：并进去等于改原文口径，`archive_fetch` 输出成倍变长，而推理不是档案要陈列的东西。代价：只在推理里出现的内容，`compaction_grep`/`archive_fetch` 仍够不到 —— 这是有意的分工，不是遗漏。 |
 
 #### 36 的分界线（三条路各管一段）
 
 | 内容状态 | 唯一真相源 | 该用的工具 |
 |---|---|---|
-| 已压缩（上下文窗口外、但文件里还有） | 压缩档案 + 会话日志 | `archive_grep` / `archive_fetch` |
-| 未压缩（一直没被压过） | 会话日志本体 | `scan_quote`（字符级）/ `search_OMNIA` |
-| 摘要（有损 35:1） | `dsh_compaction` | `archive_find` / `search_OMNIA(compactions)` |
+| 已压缩（上下文窗口外、但文件里还有） | 压缩档案 + 会话日志 | `compaction_grep` / `archive_fetch` |
+| 未压缩（一直没被压过） | 会话日志本体 | `session_grep_quote`（字符级）/ `omnia_search` |
+| 摘要（有损 35:1） | `dsh_compaction` | `archive_find` / `omnia_search(compactions)` |
 
-★ 注意：压缩**不删文件**。所以 `scan_quote` 天然覆盖全场（含已压缩段）；
-  而 `archive_grep` 只覆盖遮蔽集。这是「谁扫得到」的分界，不是「谁更准」的分界。
+★ 注意：压缩**不删文件**。所以 `session_grep_quote` 天然覆盖全场（含已压缩段）；
+  而 `compaction_grep` 只覆盖遮蔽集。这是「谁扫得到」的分界，不是「谁更准」的分界。
 
 #### 38 的判据（怎么在返回里看出误用）
 
-`search_OMNIA(my_session=<别人的会话>)` ⇒ 该场命中全被标 `in_context` 并后置。
+`omnia_search(my_session=<别人的会话>)` ⇒ 该场命中全被标 `in_context` 并后置。
 现在返回体带两种可审计信号：
 
 - `注：上下文窗口：会话 X 已压 N 条 seq ⇒ 窗口内命中 M 条` —— N 若为 0 而该场明显压过，说明 id 没对上（前缀问题）。
@@ -1857,7 +1857,7 @@ slim    DROP 主表两列 —— **只用了 12 秒**              ✓
 #### 考核标准的来源换了一次
 
 金标 12 条是**自己挑的**，会挑出自己喜欢的形状。新增**重放考核**：从用户设定集的 12 个会话导出里
-抽当年的回查类工具调用（draftpad_find / search_OMNIA / archive_find|grep / draftpad_scan），
+抽当年的回查类工具调用（draftpad_find / omnia_search / archive_find|grep / draftpad_browse），
 期望集 = 当年那次调用返回记录 id，重放看今天还能不能捞到同一批。
 抽取脚本内置脱敏（路径/密码/令牌/邮箱/IP 整条丢弃），产物进 `tools/bench/replay_golden.json`。
 

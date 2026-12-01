@@ -9,7 +9,7 @@
     · 会话正文（dsh_message） —— 当时怎么讨论出来的，含工具输出
     · 压缩摘要（dsh_compaction）—— 被压掉的上文
   现有的 draftpad_find / archive_find 各自只搜一个源，得手动跑三遍再人工合并。
-  search_OMNIA 把它们合成一次调用，但**不替代**它们——精细模式（vector /
+  omnia_search 把它们合成一次调用，但**不替代**它们——精细模式（vector /
   fulltext / clue / keyword / condition / rerank / expand）仍然在那两个工具里。
 
 能力矩阵（决定了三路覆盖到哪）：
@@ -1110,7 +1110,7 @@ def format_hits(result: dict[str, Any]) -> str:
         tag = "/".join(h.matched_by)
         lines.append(f"[{i}] 「{label_of[h.source]}」score={h.score:.3f} 路由={tag}")
         if h.source == "messages":
-            # ★ 必须给出**完整 guid**：调用方下一步就是 message_context(guid)，
+            # ★ 必须给出**完整 guid**：调用方下一步就是 message_neighbors(guid)，
             #   只显示 session_id 等于给了结果却接不上下一步（2026-10-25 实测踩到）。
             lines.append(
                 f"    guid={h.record_id}"

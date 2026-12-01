@@ -4,7 +4,7 @@
 > 决策台账见 `DESIGN.md` #30 / #31 / #36–#40；实测数字见 `用户笔记/检索/2026-11-07-自造词检索-短语约束与稀有词实测.md`。
 > 本文件只列**没做的**，做完了就删行。
 >
-> ⚠ 2026-11-28 更新：**引文类查询已分流出去**（`scan_quote`，字符级扫描，DESIGN #36）。
+> ⚠ 2026-11-28 更新：**引文类查询已分流出去**（`session_grep_quote`，字符级扫描，DESIGN #36）。
 > 下面第 1/2 项针对的是**概念查询**（两三个词）的召回与排序，与引文路不重叠。
 
 ## 1 · 稀有词必选（common terms）—— 已实测有效，但前置未满足
@@ -24,7 +24,7 @@
 ## 2 · 字符级 trigram 索引 —— 治「token 内子串」（**先别建**，见下）
 
 > 2026-11-28 实测结论：**扫描已经够快，索引先不建**。
-> `scan_quote` 直接扫 zstd 原文：全库 255 文件 / 1.7 GB / **5.2 秒**；指定会话 **57 ms**。
+> `session_grep_quote` 直接扫 zstd 原文：全库 255 文件 / 1.7 GB / **5.2 秒**；指定会话 **57 ms**。
 > trigram 索引要 ×2~3 存储、还要多一份写入路径与「索引 vs 原文谁对」的口径。
 > 只有当「单次全库扫描 > 10 秒」或「扫描要进热路径（每次对话都跑）」时才值得。
 
@@ -59,7 +59,7 @@
 
 **怎么在坏案例里认出来**：
 ```
-search_OMNIA(query, sources="compactions", session=<S>)
+omnia_search(query, sources="compactions", session=<S>)
   命中里出现 dsh_session=S 且 id == max(id) 的那条 ⇒ 这就是「已在你上下文里的那份摘要」
 ```
 症状与 ④ 同族：把「你手上已有的东西」当历史返回，白占名额，还可能让人误以为「这是旧档案」。
@@ -80,7 +80,7 @@ search_OMNIA(query, sources="compactions", session=<S>)
 -- 该会话有多个代际 ⇒ 有跨代际风险
 SELECT source_gens, COUNT(*) FROM dsh_message WHERE session_id=? GROUP BY source_gens;
 ```
-再对照：`archive_grep(session=…)` 明明能命中的 seq，`in_context` 却判得与直觉相反。
+再对照：`compaction_grep(session=…)` 明明能命中的 seq，`in_context` 却判得与直觉相反。
 
 **为什么不现在修**：`dsh_compaction` 表**没有** gens 列，要修得先改收割口径（给档案记 `source_gens`）
 ＝表结构级改动；顺手改会把「检索改造」变成「收割改造」，风险不成比例。

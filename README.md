@@ -149,30 +149,41 @@ DSH 会自动压缩长会话——把早期消息压成一段约 35:1 的摘要�
 
 ## 2. 工具清单（14 个）
 
+> **改名对照（2026-12-01）** —— 判据：*同一次选择里不许有两个看起来做同一件事的名字*。
+> 旧名仍出现在 CHANGELOG 里（那是历史记录，不改写）。
+>
+> | 旧名 | 新名 | 为什么改 |
+> |---|---|---|
+> | `archive_grep` | **`compaction_grep`** | 它只在**压缩遮蔽区**（全场的 10~30%）里搜；`archive` 让人以为能搜全档 |
+> | `scan_quote` | **`session_grep_quote`** | 它扫的是**整份**会话日志、按原话字符级；`scan` 与 `draftpad_browse`/`scan_myfilesystem_indices` 撞 |
+> | `draftpad_scan` | **`draftpad_browse`** | 它是**读**账本（按游标顺序），不是搜；`scan` 会让人以为要传关键词 |
+> | `message_context` | **`message_neighbors`** | 它是「按 guid 取一条会话正文 + 前后各 N 条」——`context` 太虚，`neighbors` 直接说明"看邻居" |
+> | `search_OMNIA` | **`omnia_search`** | 63 个工具里**唯一带大写字母**的名字，而工具名大小写敏感；拉丁 `omnia`（一切）保留，改成小写并前置，与 `compaction_grep` 的「范围_动作」同构 |
+
 | 工具 | 用途 |
 |---|---|
 | `draftpad_write` | 追加一条笔记（推荐） |
-| `draftpad_scan` | 按游标顺序读账本（省 token 的浏览） |
+| `draftpad_browse` | 按游标顺序读账本（省 token 的浏览） |
 | `draftpad_amend` | **批量追加式修订**（不改原文，在末尾追加指针段） |
 | `draftpad_find` | 多路检索（精确 `auto` / 模糊 `vector` / 纯字面 `fulltext`…）|
 | `draftpad_tags` | 枚举用过的标签 |
 | `archive_find` | 检索压缩档案（摘要 + 防漏网层） |
 | `archive_expand` | 展开一条档案：摘要全文 + 遮蔽指针清单 |
 | `archive_fetch` | **取回被遮蔽事件的原文**（seq / guid 双入口） |
-| `archive_grep` | 在**压缩遮蔽区**内按关键词搜原文（未命中必报覆盖率） |
+| `compaction_grep` | 在**压缩遮蔽区**内按关键词搜原文（未命中必报覆盖率） |
 | `archive_list` | 一场会话被压过几次、每段盖了哪些 seq（含真实跨度） |
 | `archive_status` | 收割器与档案的健康检查 |
-| `scan_quote` | **按原话**扫会话全文：字符级、标点无关、含未压缩部分（全库约 5 s / 单场 60 ms） |
-| `search_OMNIA` | 跨源一次检索（草稿纸 / 会话正文 / 压缩摘要）；`in_session` 限定只搜哪一场 |
-| `message_context` | 按 guid 取一条会话正文 + 前后上下文 |
+| `session_grep_quote` | **按原话**扫会话全文：字符级、标点无关、含未压缩部分（全库约 5 s / 单场 60 ms） |
+| `omnia_search` | 跨源一次检索（草稿纸 / 会话正文 / 压缩摘要）；`in_session` 限定只搜哪一场 |
+| `message_neighbors` | 按 guid 取一条会话正文 + 前后上下文 |
 
 **怎么选**（三条路各管一段，别混）：
 
 | 你要找的东西 | 用哪个 |
 |---|---|
-| **一整句原话**（带引号 / 带标点 / 「他之前说过」） | `scan_quote` |
-| 两三个词的**概念**，不确定在哪场会话 | `search_OMNIA` |
-| **已压缩掉**的段落里的原文 | `archive_grep` → `archive_fetch` |
+| **一整句原话**（带引号 / 带标点 / 「他之前说过」） | `session_grep_quote` |
+| 两三个词的**概念**，不确定在哪场会话 | `omnia_search` |
+| **已压缩掉**的段落里的原文 | `compaction_grep` → `archive_fetch` |
 | 摘要级回顾 / 要不要展开某场 | `archive_find` / `archive_list` |
 
 ### 2.1 HTTP 桥（可选，与 MCP 同生共死）

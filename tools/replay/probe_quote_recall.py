@@ -4,10 +4,10 @@
 
 文件名: tools/replay/probe_quote_recall.py
 摘要: 复算 2026-11-28 那次「引文查询失效」的四个数：
-      ① 压缩档案对整场会话的覆盖率（为什么 archive_grep 必然 0 命中）；
+      ① 压缩档案对整场会话的覆盖率（为什么 compaction_grep 必然 0 命中）；
       ② 整句查询在 NL 全文路上的候选总数与目标名次（为什么每路取 5 条永远捞不到）；
       ③ 限定到该场（in_session）后目标的真实名次；
-      ④ scan_quote 的命中与耗时（全库 / 单场）。
+      ④ session_grep_quote 的命中与耗时（全库 / 单场）。
 依赖: melquiades.{config,dbcore,tokenizer,quote,harvest.runner}（MCP 同款解释器）
 
 跑法:
@@ -97,10 +97,10 @@ def main() -> int:
             covered += 1
     pct = (covered / text_lines * 100.0) if text_lines else 0.0
     span = (f"{min(allowed)}..{max(allowed)}") if allowed else "（空）"
-    print("# ① 档案覆盖率（为什么 archive_grep 必然 0 命中）")
+    print("# ① 档案覆盖率（为什么 compaction_grep 必然 0 命中）")
     print(f"   档案段数 {len(rows)} / 遮蔽 seq {len(allowed)} 条，跨度 {span}")
     print(f"   日志事件 {text_lines} 条 ⇒ 覆盖 {covered} 条 = {pct:.1f}%")
-    print(f"   ⇒ 目标若落在未覆盖的 {text_lines - covered} 条里，archive_grep 看不到。")
+    print(f"   ⇒ 目标若落在未覆盖的 {text_lines - covered} 条里，compaction_grep 看不到。")
 
     # ── ② 整句在 NL 全文路上的候选数与目标名次 ──
     stops = tuple(getattr(cfg.search, "stopwords", ()) or ())
@@ -123,10 +123,10 @@ def main() -> int:
         return 0
     top = float(rows2[0]["s"]) or 1.0
     guids = [r["guid"] for r in rows2]
-    # 目标：命中该场会话里**含引文**的事件（用 scan_quote 找出来）
+    # 目标：命中该场会话里**含引文**的事件（用 session_grep_quote 找出来）
     needle_hits, _st = scan_logs([log_path], a.query, limit=50)
     target_seqs = sorted({h.seq for h in needle_hits if h.seq is not None})
-    print(f"   scan_quote 在该场找到 seq {target_seqs}")
+    print(f"   session_grep_quote 在该场找到 seq {target_seqs}")
     marks = ",".join(["?"] * len(target_seqs)) if target_seqs else ""
     tg = db.query(
         "SELECT guid, seq FROM dsh_message WHERE session_id=? AND seq IN (" +
@@ -151,19 +151,19 @@ def main() -> int:
     print("   ⇒ 名次仍 >1 是因为 NL 是词袋：长文档靠词频取胜。")
     print("     所以 in_session 还配了 IN_SESSION_FETCH_FLOOR=20，再交给重排。")
 
-    # ── ④ scan_quote 的命中与耗时 ──
+    # ── ④ session_grep_quote 的命中与耗时 ──
     t0 = time.monotonic()
     one, _ = scan_logs([log_path], a.query, limit=50)
     dt1 = (time.monotonic() - t0) * 1000
     t0 = time.monotonic()
     many, st = scan_logs(logs, a.query, limit=50, per_source=3)
     dt2 = (time.monotonic() - t0) * 1000
-    print("\n# ④ scan_quote（字符级，不经分词与排序）")
+    print("\n# ④ session_grep_quote（字符级，不经分词与排序）")
     print(f"   单场：{len(one)} 条 / {dt1:.0f} ms")
     print(f"   全库：{len(many)} 条 / {dt2:.0f} ms / {st.files_scanned} 文件 / "
           f"{st.chars_scanned / 1e6:.1f} MB")
     print("\n⇒ 结论：引文查询走排序路是**通道不匹配**（候选上万、目标排几百名、每路只取 5），")
-    print("  不是排序不够好。原话请走 scan_quote。")
+    print("  不是排序不够好。原话请走 session_grep_quote。")
     return 0
 
 

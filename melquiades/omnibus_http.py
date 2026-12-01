@@ -181,7 +181,7 @@ def do_search(payload: dict[str, Any]) -> dict[str, Any]:
 def do_context(payload: dict[str, Any]) -> dict[str, Any]:
     """展开一条会话命中的上下文。
 
-    调 `server._message_context_text(db, ...)` —— 与 MCP 工具 `message_context`
+    调 `server._message_neighbors_text(db, ...)` —— 与 MCP 工具 `message_neighbors`
     走**同一个实现**（它内部按 line_no 排序取相邻 N 条，绕开了「line_no 稀疏 →
     ±N 取不到邻行」的坑），但**传本桥自己的连接**。
 
@@ -196,7 +196,7 @@ def do_context(payload: dict[str, Any]) -> dict[str, Any]:
 
     from . import server as mcp_server  # 延迟 import：mcp 依赖不进启动热路径
 
-    text = mcp_server._message_context_text(
+    text = mcp_server._message_neighbors_text(
         st["db"],
         guid=guid,
         before=int(payload.get("before") or 3),

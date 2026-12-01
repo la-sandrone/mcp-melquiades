@@ -30,11 +30,11 @@ DEFAULT_OUT = Path(__file__).resolve().parent / "bench" / "replay_golden.json"
 # 回查类工具：它们的共同点是「用查询串或指针到旧数据里捞东西」
 LOOKBACK_TOOLS = (
     "draftpad_find",
-    "search_OMNIA",
+    "omnia_search",
     "archive_find",
-    "archive_grep",
-    "draftpad_scan",
-    "message_context",
+    "compaction_grep",
+    "draftpad_browse",
+    "message_neighbors",
     "session_event_search",
 )
 

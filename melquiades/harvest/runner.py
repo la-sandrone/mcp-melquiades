@@ -69,7 +69,7 @@ def discover_session_logs(root: Path | str, *, warn: bool = True) -> list[str]:
         故 v4 及以后【根本发现不了】。改为按名解析代数后，v5/v6… 无需改码。
 
     ★ 这个函数是**唯一**的会话文件枚举入口（2026-11-28 抽出）：收割器与
-      scan_quote 都调它。抄第二份等于制造两份真相 —— 一份认 v4、一份还认 v3，
+      session_grep_quote 都调它。抄第二份等于制造两份真相 —— 一份认 v4、一份还认 v3，
       而症状是「某条路永远找不到新会话」，不报错。
     """
     root = Path(root)
