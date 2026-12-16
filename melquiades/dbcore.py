@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional, Sequence
@@ -24,6 +26,37 @@ import mariadb
 from melquiades.config import MariadbConfig
 
 logger = logging.getLogger(__name__)
+
+#: 从连接器消息里取 **OS errno**（形如 "Can't connect to server on '127.0.0.1' (110)"）。
+_OS_ERRNO_RE = re.compile(r"\((\d+)\)")
+
+# ── 折叠状态（connect_error_fold）──────────────────────────────────
+#: 本进程内**已经报过**的 errno。
+#: ★ 为什么是模块级而不是实例级：同一进程里可能有多个 MariaDB 实例
+#:   （server 单例 / cli / omnibus_http 各自 new 一个），而"这条错误已经告诉过你了"
+#:   是**进程级**的事实 —— 按实例折叠会把同一条消息重复三遍。
+_FOLDED_REPORTED: set[int] = set()
+_FOLD_LOCK = threading.Lock()
+
+
+def _claim_fold_slot(errno: int) -> bool:
+    """占坑：True = 这条 errno 本进程还没报过，现在该报；False = 报过，静默。
+
+    加锁是因为连接可能来自多个线程（harvest 定时器 + 工具调用并发）。
+    集合的 add 在 CPython 里是原子的，但"查 + 加"两步不是 —— 不加锁会出现
+    两个线程同时判定"我是第一个"，把同一条错误打两遍。
+    """
+    with _FOLD_LOCK:
+        if errno in _FOLDED_REPORTED:
+            return False
+        _FOLDED_REPORTED.add(errno)
+        return True
+
+
+def reset_folded_errors() -> None:
+    """清空折叠状态（**仅供测试**；生产进程内不需要，重启即重置）。"""
+    with _FOLD_LOCK:
+        _FOLDED_REPORTED.clear()
 
 
 class MariaDB:
@@ -68,6 +101,44 @@ class MariaDB:
         except (TypeError, ValueError):
             return True
 
+    @staticmethod
+    def _os_errno(exc: BaseException) -> Optional[int]:
+        """取出这次失败的 **OS errno**（如 110），取不到再退回连接器的 .errno。
+
+        ★ 为什么不能直接用 exc.errno：mariadb 连接器把 errno 填成**连接器层**
+          错误码 —— 连不上/超时一律 2002，真正的 OS errno 只出现在**消息文本**里
+          （"(110)" / "(115)"）。而用户在 connect_error_fold 里写的是 110，
+          按 .errno 折叠会折叠 2002，等于没生效（且会误伤所有连接失败）。
+          取证：tools/replay/verify_db_retry.py 头部注释（2026-09-22 实测）。
+        """
+        msg = str(exc.args[0]) if getattr(exc, "args", None) else str(exc)
+        m = _OS_ERRNO_RE.search(msg)
+        if m:
+            return int(m.group(1))
+        raw = getattr(exc, "errno", None)
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _fold_errnos(cfg: MariadbConfig) -> frozenset[int]:
+        """把 connect_error_fold 规范化成 errno 集合（容错标量/字符串写法）。
+
+        配置校验（config._validate_mariadb）已经会拦坏值，这里再兜一层是因为
+        MariaDB 也可能被直接构造（测试 / 脚本），不该因为漏了校验就炸在 except 里。
+        """
+        raw = getattr(cfg, "connect_error_fold", ()) or ()
+        if isinstance(raw, (int, str)):
+            raw = [raw]
+        out: set[int] = set()
+        for item in raw:
+            try:
+                out.add(int(item))
+            except (TypeError, ValueError):
+                logger.warning("connect_error_fold 含非整数项 %r，已忽略", item)
+        return frozenset(out)
+
     def _connect(self) -> mariadb.Connection:
         """新建一个连接。**调用方负责关闭**（或使用下面的封装）。
 
@@ -85,9 +156,12 @@ class MariaDB:
         attempts = max(1, int(c.connect_retries) + 1)
         budget = float(c.connect_retry_budget_sec)
         base_timeout = max(1, int(c.connect_timeout))
+        fold = self._fold_errnos(c)
         t0 = time.monotonic()
         last_exc: Optional[BaseException] = None
         failures = 0
+        announced = 0     # 本次序列里真的打出来的失败条数（决定"已恢复"要不要报）
+        folded = 0        # 本次序列里被折叠吞掉的条数（只在放弃时报总数）
         for i in range(attempts):
             remaining = budget - (time.monotonic() - t0)
             if remaining <= 0:
@@ -116,26 +190,56 @@ class MariaDB:
                 failures += 1
                 elapsed = time.monotonic() - t0
                 wait = float(c.connect_retry_backoff_sec) * (i + 1)
+                # ── 折叠判定（connect_error_fold）──
+                # 必须在 break 之前算：这次即便直接放弃，也要记进 folded/announced 的账。
+                errno = self._os_errno(exc)
+                in_fold = errno is not None and int(errno) in fold
+                announce = _claim_fold_slot(int(errno)) if in_fold else True
+                if announce:
+                    announced += 1
+                else:
+                    folded += 1
                 if i + 1 >= attempts or elapsed + wait >= budget:
                     break
-                # 噪声闸门（2026-10-30）：短超时下一个黑洞窗口会连出好几条同样的告警。
-                # 首次失败用 WARNING（用户要看得见），后续降 INFO；最终成功时补一条汇总。
-                emit = logger.warning if failures == 1 else logger.info
-                emit("DB 连接失败（第 %d/%d 次，单次上限 %ds，累计 %.1fs），"
-                     "%.1fs 后重试：%s",
-                     i + 1, attempts, timeout, elapsed, wait, exc)
+                # 三档输出：
+                #   ① 折叠列表里的 errno 且是**本进程第一次** ⇒ WARNING 一条，讲清"以后不报了"
+                #   ② 折叠列表里但已报过 ⇒ DEBUG（默认级别不可见 = 静默消化，但信息没丢）
+                #   ③ 不在折叠列表 ⇒ 保持原噪声闸门（首次 WARNING，后续 INFO）
+                if announce and in_fold:
+                    logger.warning(
+                        "DB 连接失败（第 %d/%d 次，单次上限 %ds，累计 %.1fs），"
+                        "%.1fs 后重试：%s  ← errno %d 在折叠列表（connect_error_fold）里，"
+                        "本进程内此后同类只记 DEBUG，不再告警",
+                        i + 1, attempts, timeout, elapsed, wait, exc, errno)
+                elif announce:
+                    emit = logger.warning if announced == 1 else logger.info
+                    emit("DB 连接失败（第 %d/%d 次，单次上限 %ds，累计 %.1fs），"
+                         "%.1fs 后重试：%s",
+                         i + 1, attempts, timeout, elapsed, wait, exc)
+                else:
+                    logger.debug("DB 连接失败（第 %d/%d 次，单次上限 %ds）：%s（errno %d 已折叠）",
+                                 i + 1, attempts, timeout, exc, errno)
                 time.sleep(wait)
             else:
                 if failures:
-                    logger.warning("DB 连接已恢复（此前失败 %d 次，累计 %.1fs）",
-                                   failures, time.monotonic() - t0)
+                    # 只有在本次序列里**真的报过**时才补"已恢复"；全被折叠就一起静默，
+                    # 否则会出现"静默失败 + 突兀恢复"的怪异组合。
+                    if announced:
+                        logger.warning("DB 连接已恢复（此前失败 %d 次，累计 %.1fs）",
+                                       failures, time.monotonic() - t0)
+                    else:
+                        logger.debug("DB 连接已恢复（此前失败 %d 次，累计 %.1fs；均已折叠）",
+                                     failures, time.monotonic() - t0)
                 return conn
         if last_exc is None:
             raise RuntimeError(
                 f"DB 连接预算 {budget:.0f}s 不足以发出任何一次尝试"
                 f"（connect_timeout={base_timeout}s）")
-        logger.error("DB 连接连续失败 %d 次（累计 %.1fs，预算 %.0fs），放弃：%s",
-                     failures, time.monotonic() - t0, budget, last_exc)
+        # 放弃是**真故障**（7 次尝试全废，调用方会拿到异常），所以不受折叠影响，
+        # 永远 ERROR 一条；但把被折叠的条数报出来，免得"静默"变成"不知道发生了多少次"。
+        logger.error("DB 连接连续失败 %d 次（累计 %.1fs，预算 %.0fs），放弃：%s%s",
+                     failures, time.monotonic() - t0, budget, last_exc,
+                     f"（其中 {folded} 次属折叠错误，未逐条输出）" if folded else "")
         raise last_exc
 
     @contextmanager

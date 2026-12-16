@@ -156,6 +156,14 @@ class MariadbConfig:
     # （2026-10-30 修正：旧实现只在退避前查预算，30s×4 实测跑到 61s）。
     # 6 次重试 + 5s 超时最坏 ≈ 56s ⇒ 设 60，保住旧配置（30s×2 ≈ 61s）的覆盖时长。
     connect_retry_budget_sec: float = 60.0
+    # ── 折叠错误列表（connect_error_fold）──
+    # 命中这些 **OS errno** 的连接失败，本进程内**首次**以 WARNING 报出，
+    # 之后同类降 DEBUG（默认级别下等于静默消化，信息仍在，只是不可见）。
+    # 为什么需要它：110 是 WSL mirrored loopback relay 的已知上游 bug（见上），
+    # harvest 每 91 秒一轮、每次卡顿连出"失败+恢复"两条 ⇒ 同一件事把日志刷满。
+    # ★ 写的是**消息里那个 OS errno**（如 110），不是连接器的 .errno（那恒为 2002）。
+    # 空集合 = 关闭折叠，每条都报。
+    connect_error_fold: frozenset[int] = frozenset({110})
     read_timeout: int = 30
     write_timeout: int = 30
     # DDL/迁移开关（测试环境可关）
@@ -469,6 +477,7 @@ class Config:
         cfg._apply(raw.get("search"), cfg.search)
         cfg._apply(raw.get("maintenance"), cfg.maintenance)
         _validate_rerank_tables(cfg.search)
+        _validate_mariadb(cfg.mariadb)
         return cfg
 
     @staticmethod
@@ -487,6 +496,34 @@ class Config:
 # ──────────────────────────────────────────────
 
 DEFAULT_CONFIG_FILENAME = "config.yaml"
+
+
+def _validate_mariadb(mariadb: Any) -> None:
+    """规范化 connect_error_fold（YAML 给 list，dataclass 默认 frozenset）。
+
+    为什么要规范化而不是直接用：Config._apply 是裸 setattr，YAML 里写
+    connect_error_fold: 110（标量）或 ["110"]（字符串）都会原样落进来；
+    等到连接失败时才会在 except 分支里炸 TypeError —— 那时错误现场和配置错误
+    已经隔了好几层，排查成本高得多。
+    """
+    raw = getattr(mariadb, "connect_error_fold", ()) or ()
+    if isinstance(raw, (int, str)):
+        raw = [raw]
+    try:
+        items = list(raw)
+    except TypeError:
+        raise ValueError(
+            f"mariadb.connect_error_fold 必须是 errno 列表（如 [110]），得到 "
+            f"{type(raw).__name__}: {raw!r}") from None
+    out: set[int] = set()
+    for item in items:
+        try:
+            out.add(int(item))
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"mariadb.connect_error_fold 含非整数项：{item!r}"
+                f"（应为 OS errno 列表，如 [110]）") from None
+    mariadb.connect_error_fold = frozenset(out)
 
 
 def _validate_rerank_tables(search: Any) -> None:

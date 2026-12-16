@@ -1,0 +1,14 @@
+# dsh-session-query-mariadb bundle patch
+# 提供 ctx.sessionQuery（同名服务）；挂载时必须停用 session-query-sqlite 行。
+- insert:
+    - id: session-query-mariadb
+      name: 'dsh-session-query-mariadb'
+      config:
+        defaultLimit: 20
+        maxLimit: 100
+        snippetChars: 240
+        endpoint: 'http://127.0.0.1:9010'
+        requestTimeoutMs: 8000
+        readWindowMax: 50
+        persistedReadConcurrency: 4
+        preparedSessionCacheSize: 5

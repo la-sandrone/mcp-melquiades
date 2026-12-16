@@ -1,0 +1,38 @@
+{
+  "name": "dsh-session-query-mariadb",
+  "version": "0.1.0",
+  "description": "DSH sessionQuery provider backed by the workspace MariaDB index (replaces the dead SQLite full-text provider)",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.3.0-rc.2 <0.4.0"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-query": "0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "~3.20.0"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "session-query",
+    "mariadb"
+  ],
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md"
+  ]
+}

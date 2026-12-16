@@ -15,6 +15,8 @@ config.yaml
 __pycache__/
 *.py[cod]
 *.log
+# 本地 peer 解析桥（指向 DSH profile 的 node_modules，仅本机部署用）
+plugins/*/node_modules
 .venv/
 venv/
 .pytest_cache/

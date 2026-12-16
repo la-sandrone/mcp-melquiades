@@ -27,6 +27,7 @@ import zstandard as zstd
 
 from melquiades.harvest.message_extract import messages_from_events
 from melquiades.harvest.reader import session_id_from_path
+from melquiades.event_surface import apply_surface_events, ensure_event_surface_table, reset_surface_session
 from melquiades.tokenizer import tokenize_cjk_ub, tokenize_cjk_ub_v2
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,7 @@ class MessageStore:
         # cfg 只用于判「侧表模式」（search.messages_fts_table 非空）。
         # 默认 None 是为了不破坏既有调用方；没传就按单表模式走。
         self._cfg = cfg
+        self._surface_table_ready = False
 
     def get_cursor(self, log_path: str) -> tuple[int, int]:
         """返回 (byte_offset, line_base)；无记录则 (0, 0)。"""
@@ -222,6 +224,21 @@ class MessageStore:
             )
         return len(atts)
 
+    # ── 事件 surface（current / shadowed；缺行 = log-only） ──
+
+    def _ensure_surface_table(self) -> None:
+        if not self._surface_table_ready:
+            ensure_event_surface_table(self._db)
+            self._surface_table_ready = True
+
+    def reset_surface(self, session_id: str, gens: int) -> int:
+        self._ensure_surface_table()
+        return reset_surface_session(self._db, session_id, gens)
+
+    def apply_surface(self, session_id: str, gens: int, events: list) -> int:
+        self._ensure_surface_table()
+        return apply_surface_events(self._db, session_id, gens, events)
+
 
 def transcribe_one(
     path: str,
@@ -289,6 +306,15 @@ def transcribe_one(
 
     stats["rows"] = store.insert_messages(rows, session_id, gens, cwd)
     stats["attachments"] = store.insert_attachments(atts, session_id, gens)
+    # surface 必须在推进消息游标前落库：失败则保留游标，下一轮重放本批
+    # （消息 insert 是 guid upsert，幂等；surface 更新也幂等）。
+    try:
+        if getattr(res, "truncated", False):
+            store.reset_surface(session_id, gens)
+        store.apply_surface(session_id, gens, res.lines)
+    except Exception as exc:  # noqa: BLE001
+        stats["errors"].append(f"surface: {type(exc).__name__}: {exc}")
+        return stats
     if res.new_offset > offset or res.line_count:
         store.advance_cursor(path, res.new_offset, line_base + res.line_count,
                              os.path.getsize(path))

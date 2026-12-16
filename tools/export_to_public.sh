@@ -51,6 +51,7 @@ ALLOW_TOOLS=(
   tools/scan_paths.py
   tools/backfill_compaction_v2.py
   tools/verify_archive_v2.py
+  tools/backfill_event_surface.py  # T19：离线回填 dsh_event_surface（通用，无个人路径）
   tools/bench_search.py          # 基准脚本（数据由 --build 从本机库生成，不随包）
   tools/extract_replay_calls.py  # 回查调用抽取器（源目录必须显式 --dir）
   tools/replay/probe_quote_recall.py
@@ -93,7 +94,7 @@ for d in "${ALLOW_DIRS[@]}"; do
     if tar -C "$SRC" -cf - \
          --exclude='__pycache__' --exclude='*.pyc' --exclude='*.bak*' \
          --exclude='.env' --exclude='.cache' --exclude='*.log' --exclude='.DS_Store' \
-         --exclude='_generated' \
+         --exclude='_generated' --exclude='node_modules' --exclude='.pytest_cache' \
          "$d" | tar -C "$DST" -xf -; then
       ok "$d/"
     else

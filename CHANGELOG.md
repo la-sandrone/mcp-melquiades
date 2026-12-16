@@ -5,6 +5,117 @@
 
 ---
 
+## 2026-12-16 — T19：MariaDB 接管 DSH `sessionQuery` 搜索（新增侧表 `dsh_event_surface` + HTTP 桥端点 + DSH 插件）
+
+### 动机
+
+DSH 内置 `session-query-sqlite` 首次搜索整库重建，超过工具 30s 超时后索引仍为空、
+下次再从头重建，会话检索永远不可用。本工作区改为让 MariaDB 已有 `dsh_message` /
+`dsh_message_fts` 直接出结果：新增只读查询模块 `melquiades/session_query.py`，
+HTTP 桥增加 `/session-query/{sessions,events,generation}`，并交付 DSH host 插件
+`plugins/dsh-session-query-mariadb`（继承 `SessionQueryEngine`，仅实现两个 abstract 搜索方法）。
+
+### 关键决策
+
+- 不重建索引、不扫描日志：搜索直接查既有 MySQL/MariaDB 表；启动不连数据库，故障在搜索时 fail-loud。
+- 新增 `dsh_event_surface`（`current`/`shadowed`，缺行=`log-only`）：`dsh_message.is_shadowed` 与
+  `dsh_compaction_v2.shadowed_guids` 都不是真 surface；replace 按 surface 顺序维护（存在数值 `startSeq > endSeq`）。
+- 中文复用既有 bigram FULLTEXT；单会话搜索改为会话索引扫描以规避全局 FTS 过滤无命中的满分扫描；
+  session 搜索小集合走扫描、大集合走 FTS 无 ORDER BY 流式。
+- 游标绑定规范化请求 fingerprint + 语料世代 hash（来自 `dsh_message_cursor`），陈旧报 `SESSION_QUERY_STALE_CURSOR`。
+ - 游标绑定规范化请求 fingerprint + 语料世代 hash（来自 `dsh_message_cursor`），陈旧报 `SESSION_QUERY_STALE_CURSOR`。
+ - 上线挂载：profile `web` 用符号链接接入插件（profile `node_modules/dsh-session-query-mariadb` → 插件目录；
+   插件目录内 `node_modules` → profile 的 `profiles/node_modules` 以解析 peer 依赖）；`session-query-sqlite` disabled、
+   `session-query-mariadb` 启用、`tool-session-query` 启用。实际 DSH 工具已验证：`session_search("口径")` 返回 6 条；
+   `session_event_search("MariaDB")`、过滤组合、`session_trace`、`session_event_read` 均正常；无 `SESSION_QUERY_*` 错误。
+ - **失败经验（上线现场）**：在 DSH Web 运行中直接改 profile `cordis.patch.yml` 会触发 `dsh-hmr` 实时重载；
+   我们的 patch 同时禁用 `session-query-sqlite`（当时唯一 `sessionQuery` 提供方）并加入新 provider，
+   新 provider 未及时激活时 `ctx.sessionQuery` 空缺；`SessionController.static inject` 依赖 `sessionQuery`，
+   因此 `sessionController` 停用，网关报 `session/cancel: active Service "sessionController" is unavailable`，
+   会话交互冻结。上游 `session-query` 明确无 fallback；`dsh-hmr` 对失败的替换版本「旧版不恢复、缺依赖条目等待」。
+   **教训**：切换 `sessionQuery` 这种核心服务提供方必须停机后改 profile（或先在隔离 profile 验证），
+   不能编辑运行中的 profile patch；本次最终用 `cordis.patch.yml.old` / `.new` 停机 `mv` 改名完成切换。
+ - 完整交接、查询语义、限制与验证记录见 `T19-sessionQuery-MariaDB-交接说明.md`；失败复盘见
+   `T19-sessionQuery-MariaDB-失败经验.md`；文献调研与设计依据见 `T19-sessionQuery-MariaDB-研究笔记.md`。
+
+---
+
+## 2026-12-09 — 连接错误折叠（connect_error_fold）：同一条 110 只说一次
+
+### 动机：**这是为 WSL 上游的 110 错误专门设的，不是通用降噪**
+
+先把因果关系钉死：这条折叠的**唯一**服务对象是
+`Can't connect to server on '127.0.0.1' (110)` —— 一个**不属于本项目的 bug**。
+
+WSL2 `networkingMode=mirrored` 把 127/8 的 TCP/UDP 用策略路由拽出 `lo`
+（`ip route get 127.0.0.1` → `... dev loopback0 table 127`），于是连本机 Windows 侧
+的服务实际走 loopback relay；relay 偶发把端口/校验和算错，内核认不出 ⇒ SYN 重传全废
+⇒ 吃满 `connect_timeout` ⇒ `errno 110`。上游三个 issue 至今**全部 open**：
+
+- microsoft/WSL#40343 — SYN-ACK 回到错误的临时端口（多人独立复现）
+- microsoft/WSL#41137 — relay dial 错目的端口 / 校验和 14 字节偏移
+- microsoft/WSL#10855 — connect 挂到 timeout 用尽（2023 年开，未修）
+
+**它修不了、也不影响使用**（重试一次就成），所以本项目的应对只能是"让它的代价小一点"：
+2026-10-30 把 `connect_timeout` 从 30 压到 5，单次卡顿从 30 秒降到 6 秒。
+但**条数没变**——WSL mirrored 的 relay 仍每 91 秒一轮地偶发一次，
+而每次卡顿固定产出**一对**日志：
+
+```
+20:51:21 WARNING  DB 连接失败（第 1/7 次，单次上限 5s，累计 5.0s），1.0s 后重试：(110)
+20:51:22 WARNING  DB 连接已恢复（此前失败 1 次，累计 6.0s）
+20:51:27 WARNING  DB 连接失败（...）
+20:51:28 WARNING  DB 连接已恢复（...）
+```
+
+每 6 秒一对、整夜不止。**信息量在第一对之后就是零**——病因早已定案、修不了、
+也不影响使用，剩下的纯是噪音。所以把"同一 errno 只说一次"做成可配置行为。
+
+★ 换句话说：**这是给一个上游 bug 打的降噪补丁，不是对"错误"本身的政策。**
+  判据在这里 —— 一旦 WSL 修好，这个配置项应当被**清空**（见 `config.yaml` 的拆除条件：
+  #40343 / #41137 关闭且 release note 提到 port/checksum 修复，加上「睡 60s → 连一次」
+  ×300 轮 0 命中）。届时若还把 `[110]` 留在配置里，那才是真正的"掩盖问题"。
+
+### 变更
+
+新配置项 `mariadb.connect_error_fold`（**折叠错误列表**），默认 `[110]`。
+
+| 情形 | 行为 |
+|------|------|
+| errno 在折叠列表、本进程**第一次** | WARNING 一条，并写明"此后同类只记 DEBUG" |
+| errno 在折叠列表、已经报过 | **DEBUG**（默认级别不可见 = 静默消化） |
+| errno 不在折叠列表 | 保持原噪声闸门（首次 WARNING、后续 INFO） |
+| 本次序列里全被折叠 | 连"已恢复"也一起降 DEBUG，避免"静默失败 + 突兀恢复" |
+| 7 次尝试全废（放弃） | **仍无条件 ERROR 一条**，并报出其中折叠了几次 |
+
+### 两个实现上的关键点
+
+**① 折叠的是消息里的 OS errno，不是 `exc.errno`。**
+mariadb 连接器把 `errno` 填成**连接器层**错误码——连不上/超时一律 `2002`，
+真正的 `110` 只出现在消息文本里。照 `.errno` 折叠会变成"折叠所有连接失败"，
+等于把 1040/1045 这类**该看**的错误一起吞掉。所以 `_os_errno()` 先从消息里
+取 `(\d+)`，取不到才退回 `.errno`。
+
+**② 折叠状态是模块级、不是实例级。**
+同一进程里可能有多个 `MariaDB` 实例（server 单例 / cli / omnibus_http 各自 new），
+而"这条错误已经告诉过你了"是**进程级**事实——按实例折叠会把同一条消息重复三遍。
+占坑用锁包住"查 + 加"，否则并发下两条线程会同时判定自己是第一个。
+
+### 为什么不是彻底静默
+
+降的是 DEBUG 而不是删掉：**信息没丢，只是默认不可见**。
+哪天要查"到底还犯不犯、犯了几次"，把 logger 调到 DEBUG 就能看见；
+而放弃（真故障）永远 ERROR，不参与折叠。
+
+### 验收
+
+新增 `tests/test_db_fold.py`（6 条，桩替换 `mariadb.connect`，不连库）：
+首报一次 → 第二次静默；非折叠 errno 每次都报；空列表 = 关闭折叠；
+`.errno=2002` 但消息含 `(110)` 时按 110 折叠；配置规范化与坏值拒绝。
+全套 `pytest` 119 passed。
+
+---
+
 ## 2026-12-01 — 工具面严格化：首行带签名、未知参数在协议层就拒、缺参数回用法卡
 
 ### 起因（两场真实事故，同一个病根）

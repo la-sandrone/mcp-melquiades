@@ -33,6 +33,7 @@ from melquiades.retrieval import (
     Retriever,
 )
 from melquiades.schema import ensure_all_vectors
+from melquiades.event_surface import ensure_event_surface_table
 from melquiades.sqlguard import COLS_COMPACTION, COLS_DRAFTPAD, SqlGuardError
 from melquiades.tokenizer import tokenize
 from melquiades.omnibus import (
@@ -1546,6 +1547,11 @@ def _init_state(config_path: str) -> None:
         _store.ensure_tables()
         vec_status = ensure_all_vectors(_db)
         logger.info("vector columns: %s", vec_status)
+        try:
+            surface_status = ensure_event_surface_table(_db)
+            logger.info("event surface table: %s", surface_status)
+        except Exception as exc:
+            logger.warning("ensure_event_surface_table failed: %s", exc)
 
     _runner = HarvestRunner(_cfg, _store, _retriever)
 

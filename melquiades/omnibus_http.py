@@ -23,6 +23,15 @@
       → {"ok": true, "hits": [...], "stats": {...}, "notes": [...], "took_ms": 12.3}
   POST /context  {"guid","before"?,"after"?,"max_chars"?}
       → {"ok": true, "text": "..."}
+  POST /session-query/sessions   {"query","allowedSessionIds","eventFilters","limit","offset","snippetChars","expectedGeneration"?}
+      → {"ok": true, "items": [{"sessionId","bestMatch"}], "hasMore": bool, "generation": "v1-..."}
+  POST /session-query/events     {"sessionId","query","filters","limit","offset","snippetChars","expectedGeneration"?}
+      → {"ok": true, "items": [SessionEventSearchHit], "hasMore": bool, "generation": "v1-..."}
+  POST /session-query/generation {"scope":"sessions"|"events","sessionId"?}
+      → {"ok": true, "generation": "v1-..."}
+
+  session-query 失败时 HTTP 仍 200，返回 {"ok": false, "code": "SESSION_QUERY_...", "error": "..."}
+  （由 DSH provider 映射为 SessionQueryError；绝不静默返回空页）。
 
   hits 每项：{source, record_id, score, matched_by, snippet, meta}
   与 OmnibusHit 字段一一对应，不做重命名——UI 侧按同一套名字读。
@@ -46,6 +55,7 @@ from .config import Config, default_config_path
 from .dbcore import MariaDB
 from .omnibus import DEFAULT_MODES, DEFAULT_SOURCES, SOURCE_SPECS, WEIGHTS, OmnibusSearcher
 from .retrieval import Retriever
+from .session_query import SessionQueryBackend, SessionQueryBackendError
 
 logger = logging.getLogger("melquiades.http")
 
@@ -83,6 +93,7 @@ def _build_state(cfg: Config, *, reuse_db: "MariaDB | None" = None) -> None:
             "db": db,
             "retriever": retriever,
             "searcher": OmnibusSearcher(retriever),
+            "session_query": SessionQueryBackend(cfg.mariadb),
             "db_label": "%s:%s/%s"
             % (
                 getattr(cfg.mariadb, "host", "?"),
@@ -206,6 +217,27 @@ def do_context(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "guid": guid, "text": text}
 
 
+def do_session_query(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """sessionQuery 后端端点（只读；错误以 code 结构化返回）。"""
+    st = _require_state()
+    _maint = getattr(st.get("cfg"), "maintenance", None)
+    if _maint is not None and getattr(_maint, "enabled", False):
+        return {
+            "ok": False,
+            "code": "SESSION_QUERY_INDEX_FAILED",
+            "error": "维护中（%s 起）：%s。此期间会话检索不可用。"
+                     % (getattr(_maint, "since", "?"), getattr(_maint, "reason", "") or "数据重建"),
+        }
+    backend: SessionQueryBackend = st["session_query"]
+    if path == "/session-query/sessions":
+        return backend.search_sessions(payload)
+    if path == "/session-query/events":
+        return backend.search_events(payload)
+    if path == "/session-query/generation":
+        return backend.generation(payload)
+    raise ValueError("not found")
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "melquiades-omnibus-bridge/1"
@@ -253,7 +285,11 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/health":
             body = _state_ok()
-            body["endpoints"] = ["GET /health", "POST /search", "POST /context"]
+            body["endpoints"] = [
+                "GET /health", "POST /search", "POST /context",
+                "POST /session-query/sessions", "POST /session-query/events",
+                "POST /session-query/generation",
+            ]
             self._send(200, body)
             return
         self._send(404, {"ok": False, "error": "not found"})
@@ -269,6 +305,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, do_search(payload))
             elif path == "/context":
                 self._send(200, do_context(payload))
+            elif path in ("/session-query/sessions", "/session-query/events", "/session-query/generation"):
+                try:
+                    self._send(200, do_session_query(path, payload))
+                except SessionQueryBackendError as exc:
+                    self._send(200, {"ok": False, "code": exc.code, "error": exc.message})
             else:
                 self._send(404, {"ok": False, "error": "not found"})
         except ValueError as exc:

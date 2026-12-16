@@ -32,6 +32,12 @@ mariadb:
   # ★ 拆除条件：① #40343 / #41137 关闭且 release note 提到 port/checksum 修复；
   #   ② 「睡 60s → 连一次」×300 轮 0 命中（连打不睡测不出来）。
   #   都满足才可把 connect_timeout 调回 15~30 并摘掉 dbcore 的噪声闸门。
+  #
+  # ─── 折叠错误列表（connect_error_fold）───
+  # 命中这些 **OS errno** 的连接失败，本进程内首次以 WARNING 报出，
+  # 之后同类降 DEBUG（默认级别不可见 = 静默消化）。空列表 = 关闭折叠。
+  # ★ 写消息里的数（... (110)），不是连接器的 .errno（恒为 2002）。
+  connect_error_fold: [110]
   read_timeout: 30
   write_timeout: 30
 
