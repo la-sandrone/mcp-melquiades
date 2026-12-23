@@ -12,7 +12,7 @@
   为一个只在本机回环上跑、每天被点几十次的搜索桥引入 ASGI 栈不划算。
 
 安全边界：
-  · 只绑 127.0.0.1（默认），不对外
+  · 只绑 127.0.0.1（默认），仅本机可达
   · 校验 Host 头（防 DNS rebinding：浏览器可以把 evil.com 解析到 127.0.0.1）
   · body 上限 1 MiB
 
@@ -55,6 +55,12 @@ from .config import Config, default_config_path
 from .dbcore import MariaDB
 from .omnibus import DEFAULT_MODES, DEFAULT_SOURCES, SOURCE_SPECS, WEIGHTS, OmnibusSearcher
 from .retrieval import Retriever
+from .session_policy import (
+    brief_archive_warning,
+    filter_allowed_sessions,
+    get_archive_index,
+    subagent_keys,
+)
 from .session_query import SessionQueryBackend, SessionQueryBackendError
 
 logger = logging.getLogger("melquiades.http")
@@ -213,6 +219,7 @@ def do_context(payload: dict[str, Any]) -> dict[str, Any]:
         before=int(payload.get("before") or 3),
         after=int(payload.get("after") or 3),
         max_chars=int(payload.get("max_chars") or 1200),
+        cfg=st.get("cfg"),
     )
     return {"ok": True, "guid": guid, "text": text}
 
@@ -230,12 +237,75 @@ def do_session_query(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
     backend: SessionQueryBackend = st["session_query"]
     if path == "/session-query/sessions":
-        return backend.search_sessions(payload)
+        allowed = payload.get("allowedSessionIds")
+        explicit = payload.get("explicitSessionIds")
+        exempt = [x for x in explicit if isinstance(x, str)] if isinstance(explicit, list) else []
+        if isinstance(allowed, list) and all(isinstance(x, str) for x in allowed):
+            try:
+                filtered, warnings = filter_allowed_sessions(
+                    allowed, st.get("cfg"), st["db"], exempt_ids=exempt)
+            except Exception as exc:  # noqa: BLE001 —— 策略失败必须响亮，不许静默放行
+                raise SessionQueryBackendError(
+                    "SESSION_QUERY_INDEX_FAILED",
+                    f"session-search archive policy failed: {type(exc).__name__}: {exc}",
+                ) from exc
+            for w in warnings:
+                logger.warning("session-query archive warning: %s", w)
+            payload = dict(payload)
+            payload["allowedSessionIds"] = filtered
+        response = backend.search_sessions(payload)
+        return _annotate_query_warnings(response, st, payload, scope="sessions")
     if path == "/session-query/events":
-        return backend.search_events(payload)
+        response = backend.search_events(payload)
+        return _annotate_query_warnings(response, st, payload, scope="events")
     if path == "/session-query/generation":
         return backend.generation(payload)
     raise ValueError("not found")
+
+
+def _annotate_query_warnings(response: dict[str, Any], st: dict[str, Any],
+                             payload: dict[str, Any], scope: str) -> dict[str, Any]:
+    """给显式点名的已归档 / subagent 会话命中贴可见警告（输出 schema 无 notes 位，贴 snippet）。"""
+    if not isinstance(response, dict) or not response.get("ok"):
+        return response
+    items = response.get("items")
+    if not isinstance(items, list) or not items:
+        return response
+    cfg = st.get("cfg")
+    db = st.get("db")
+    if cfg is None or db is None:
+        return response
+    idx = get_archive_index(cfg)
+    idx.refresh()
+    sub = subagent_keys(db, getattr(cfg, "sessions_path", None))
+
+    def _prefix_for(sid: Any) -> str:
+        if not isinstance(sid, str) or not sid:
+            return ""
+        return brief_archive_warning(idx, sid, db=db, subagent=sub)
+
+    fixed: list[Any] = []
+    for item in items:
+        if not isinstance(item, dict):
+            fixed.append(item)
+            continue
+        sid = item.get("sessionId") if scope == "sessions" else payload.get("sessionId")
+        warn = _prefix_for(sid)
+        if not warn:
+            fixed.append(item)
+            continue
+        if scope == "sessions":
+            bm = item.get("bestMatch")
+            if isinstance(bm, dict):
+                bm = dict(bm)
+                bm["snippet"] = (warn + " " + str(bm.get("snippet") or "")).strip()
+                item = {**item, "bestMatch": bm}
+        else:
+            item = {**item, "snippet": (warn + " " + str(item.get("snippet") or "")).strip()}
+        fixed.append(item)
+    out = dict(response)
+    out["items"] = fixed
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):

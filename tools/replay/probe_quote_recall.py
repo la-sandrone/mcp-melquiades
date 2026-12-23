@@ -11,7 +11,7 @@
 依赖: melquiades.{config,dbcore,tokenizer,quote,harvest.runner}（MCP 同款解释器）
 
 跑法:
-  PY=/home/Castorice/ai-services/bin/python3
+  PY=<venv>/bin/python3
   $PY tools/replay/probe_quote_recall.py \
       --session 9ec27135 \
       --query "说是原神剧情对，说是拉美革命历史更对"

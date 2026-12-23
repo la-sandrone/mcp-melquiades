@@ -177,6 +177,13 @@ DSH 会自动压缩长会话——把早期消息压成一段约 35:1 的摘要�
 | `omnia_search` | 跨源一次检索（草稿纸 / 会话正文 / 压缩摘要）；`in_session` 限定只搜哪一场 |
 | `message_neighbors` | 按 guid 取一条会话正文 + 前后上下文 |
 
+**已归档会话 / subagent 口径（2026-12-23）**：搜索工具默认排除 DSH 已归档会话与 subagent
+子会话（依据 `storages/workspace.json` 的 `global.archivedSessionIds` 与裸 UUID subagent 日志）。
+`omnia_search` / `session_grep_quote` / `archive_find` 可传 `archived=exclude|include|only` 覆盖；
+显式点会话 id（`in_session` / `session` / `record_id` / `guid`）仍可搜，返回顶部会提示「已归档，
+内容很可能过时」。全局默认由 `config.yaml` 的 `dsh.exclude_archived_sessions: true` 控制（false ⇒
+默认 `include`，但 subagent 始终排除）。注意：「已归档会话」与「压缩档案（compaction）」是两个概念。
+
 **怎么选**（三条路各管一段，别混）：
 
 | 你要找的东西 | 用哪个 |
@@ -253,8 +260,8 @@ pip install -e '.[embed]'
 
 - `include`：`melquiades/`、`tools/`、`tests/`、`download_models.py`
 - `exclude`：`_backup/`、`plugins/`、`logs/`
-- `venvPath` + `venv`：`/home/Castorice` + `ai-services` —— 与 MCP 启动器 `mcp服务.toml` 的
-  `vpy = ${va}/bin/python3`（`va = ~/ai-services`）**同一个解释器**。钉错就会出现
+- `venvPath` + `venv`：`<home-dir>` + `ai-services` —— 与 MCP 启动器 `mcp服务.toml` 的
+  `vpy = ${va}/bin/python3`（`va = <venv-dir>`）**同一个解释器**。钉错就会出现
   「编辑器说有这函数、跑起来说没装」。
 
 **纯开发期工具，不影响运行**——没有 pyright 也能起服务。实测 102 个文件 / 0 error / 6.3 s。

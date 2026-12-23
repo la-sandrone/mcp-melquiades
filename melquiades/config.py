@@ -196,6 +196,9 @@ class DshConfig:
     harness_dir: Optional[str] = None        # 例 /path/to/deepseek-harness
     home: Optional[str] = None               # 显式指定则优先（逃生口）；留空 = 派生
     sessions_dir: str = "sessions"
+    # 检索默认排除 DSH 已归档会话（workspace 领域 global.archivedSessionIds）。
+    # false ⇒ 默认改为 include（subagent 子智能体会话仍始终排除）。
+    exclude_archived_sessions: bool = True
     # ⚠️ 已淘汰（2026-09-26）：日志发现改为【按文件名解析代数、取最大】
     #    （见 harvest/runner.discover_logs），因为固定名单会把 v4 及以后
     #    整个漏掉、并让"多代并存"目录盯住冻结的旧代际。此字段保留仅为
@@ -476,6 +479,7 @@ class Config:
         cfg._apply(raw.get("harvest"), cfg.harvest)
         cfg._apply(raw.get("search"), cfg.search)
         cfg._apply(raw.get("maintenance"), cfg.maintenance)
+        _validate_dsh(cfg.dsh)
         _validate_rerank_tables(cfg.search)
         _validate_mariadb(cfg.mariadb)
         return cfg
@@ -496,6 +500,15 @@ class Config:
 # ──────────────────────────────────────────────
 
 DEFAULT_CONFIG_FILENAME = "config.yaml"
+
+
+def _validate_dsh(dsh: Any) -> None:
+    """校验 dsh 段（坏配置要响亮地炸，别等检索时静默当真/当假）。"""
+    flag = getattr(dsh, "exclude_archived_sessions", True)
+    if not isinstance(flag, bool):
+        raise ValueError(
+            f"dsh.exclude_archived_sessions 必须是布尔（true/false），"
+            f"得到 {type(flag).__name__}: {flag!r}")
 
 
 def _validate_mariadb(mariadb: Any) -> None:

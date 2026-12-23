@@ -38,10 +38,25 @@ from typing import Any, Optional
 
 from melquiades.rerank import Reranker
 from melquiades.session_meta import SessionMetaIndex, UNKNOWN_WORKSPACE
+from melquiades.session_policy import (
+    build_source_policy_sql,
+    explicit_target_note,
+    get_archive_index,
+    resolve_archived_mode,
+    subagent_keys,
+)
 from melquiades.tokenizer import (build_cjk_boolean, build_cjk_query_v2,
                                   escape_like, has_cjk)
 
 logger = logging.getLogger(__name__)
+
+
+def _policy_for(source: str, policy_ctx: Any, alias: str) -> tuple[str, tuple]:
+    """按 source/alias 生成归档 + subagent 过滤片段；无策略上下文时为空。"""
+    if not policy_ctx:
+        return "", ()
+    mode, archive_index, subagent = policy_ctx
+    return build_source_policy_sql(source, mode, alias, archive_index, subagent)
 
 # ── 各源的形状与能力 ────────────────────────────────────────────────
 # select: 需要带回的列；vec=是否可用向量路；text=原文列；tok=分词列
@@ -475,7 +490,7 @@ class OmnibusSearcher:
 
 
     def _vec(self, source: str, emb: list[float], limit: int,
-             in_session: str = "") -> list[OmnibusHit]:
+             in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
         # **⚠️ 这是近似检索（ANN），结果不保证精确**
         #
         # MariaDB 的 `VECTOR KEY` 是 HNSW —— 近似最近邻，recall 可以低于 100%，
@@ -509,17 +524,26 @@ class OmnibusSearcher:
         sess_sql, sess_params = self._session_extra(source, in_session)
         if vec_table:
             qv = json.dumps(emb)
+            pol_sql, pol_params = _policy_for(source, policy_ctx, "m")
             # ★ 侧表里没有 session_id ⇒ 有会话限定时必须 JOIN 主表。
             #   2026-11-28 实测：漏了这一支，`in_session` 在向量路上**完全不生效**
             #   （top-5 全是别的会话），而其余路都对 —— 结果看起来「有点相关」，
             #   比整路空手更难发现。
-            if sess_sql:
+            if sess_sql or pol_sql:
+                cond_parts: list[str] = []
+                cond_params: list[Any] = []
+                if sess_sql:
+                    cond_parts.append("(m." + sess_sql + ")")
+                    cond_params.extend(sess_params)
+                if pol_sql:
+                    cond_parts.append("(" + pol_sql + ")")
+                    cond_params.extend(pol_params)
                 sql = ("SELECT v.guid, VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) AS _dist "
                        "FROM " + vec_table + " v "
                        "JOIN " + spec["table"] + " m ON m.guid = v.guid "
-                       "WHERE (m." + sess_sql + ") "
+                       "WHERE " + " AND ".join(cond_parts) + " "
                        "ORDER BY VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) ASC LIMIT ?")
-                rows = self._r._db.query(sql, (qv,) + sess_params + (qv, limit),
+                rows = self._r._db.query(sql, (qv,) + tuple(cond_params) + (qv, limit),
                                           readonly=True)
             else:
                 sql = ("SELECT guid, VEC_DISTANCE_COSINE(v, VEC_FromText(?)) AS _dist "
@@ -531,16 +555,24 @@ class OmnibusSearcher:
             return self._hydrate(source, pairs, "")
         # ★ in_session 必须进 SQL（不能事后过滤）：向量路本来就只给 top-k，
         #   事后过一遍等于「k 条里碰巧有这一场的才算」，而 k 通常取 5。
-        extra_sql = (" AND (" + sess_sql + ")") if sess_sql else ""
+        pol_sql, pol_params = _policy_for(source, policy_ctx, spec["table"])
+        cond_sql = ""
+        cond_params: list[Any] = []
+        if sess_sql:
+            cond_sql += " AND (" + sess_sql + ")"
+            cond_params.extend(sess_params)
+        if pol_sql:
+            cond_sql += " AND (" + pol_sql + ")"
+            cond_params.extend(pol_params)
         sql = (
             f"SELECT {spec['select']}, VEC_DISTANCE_COSINE(embedding, q.qv) AS _dist "
             f"FROM {spec['table']}, (SELECT VEC_FromText(?) AS qv) q "
-            f"WHERE embedded = 1 AND ({spec['where']}){extra_sql} "
+            f"WHERE embedded = 1 AND ({spec['where']}){cond_sql} "
             f"ORDER BY _dist ASC LIMIT ?"
         )
         # ★ 不吞异常：让 search() 记进 degraded_routes（DESIGN.md #16）。
         #   吞掉的表现是「0 命中 + ok:true」—— 比崩溃恶劣得多。
-        rows = self._r._db.query(sql, (json.dumps(emb),) + sess_params + (limit,),
+        rows = self._r._db.query(sql, (json.dumps(emb),) + tuple(cond_params) + (limit,),
                                  readonly=True)
         out = []
         for row in rows:
@@ -558,7 +590,7 @@ class OmnibusSearcher:
 
     def _fulltext(self, source: str, query: str, limit: int,
                   diag: Optional[dict] = None,
-                  in_session: str = "") -> list[OmnibusHit]:
+                  in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
         """全文路。
 
         ★ 2026-11-07：**messages 源改走 NATURAL LANGUAGE MODE**（DESIGN.md #11 修订）。
@@ -599,6 +631,8 @@ class OmnibusSearcher:
         # ★ 侧表模式：tokenized 与 FULLTEXT 索引在窄表上，MATCH 在那边做，
         #   再回主表补 meta/snippet。白名单过滤在 _hydrate 里做。
         fts_table = spec.get("fts_table")
+        pol_side, pol_side_params = _policy_for(source, policy_ctx, "m")
+        pol_main, pol_main_params = _policy_for(source, policy_ctx, spec["table"])
 
         def _rows(ex: str) -> list[dict[str, Any]]:
             if fts_table:
@@ -606,28 +640,47 @@ class OmnibusSearcher:
                 # ★ 有会话限定时必须 JOIN 主表：侧表里没有 session_id，
                 #   而「先取 top-k 再过滤」等于把限定变成掷骰子（实测目标在
                 #   目标场内排第 7~8 名，k=5 时永远取不到）。
-                if sess_sql:
+                if sess_sql or pol_side:
+                    cond_parts: list[str] = []
+                    cond_params: list[Any] = []
+                    if sess_sql:
+                        cond_parts.append("(m." + sess_sql + ")")
+                        cond_params.extend(sess_params)
+                    if pol_side:
+                        cond_parts.append("(" + pol_side + ")")
+                        cond_params.extend(pol_side_params)
                     sql = ("SELECT f.guid, MATCH(f." + col + ") AGAINST(? IN " + mode + ")"
                            " AS _s FROM " + fts_table + " f "
                            "JOIN " + spec["table"] + " m ON m.guid = f.guid "
                            "WHERE MATCH(f." + col + ") AGAINST(? IN " + mode + ") "
-                           "AND (m." + sess_sql + ") "
+                           "AND " + " AND ".join(cond_parts) + " "
                            "ORDER BY _s DESC LIMIT ?")
                     return self._r._db.query(
-                        sql, (ex, ex) + sess_params + (limit,), readonly=True)
+                        sql, (ex, ex) + tuple(cond_params) + (limit,), readonly=True)
                 sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN " + mode + ") AS _s "
                        "FROM " + fts_table + " "
                        "WHERE MATCH(" + col + ") AGAINST(? IN " + mode + ") "
                        "ORDER BY _s DESC LIMIT ?")
                 return self._r._db.query(sql, (ex, ex, limit), readonly=True)
+            where_parts = [
+                f"MATCH({spec['tok_col']}) AGAINST(? IN {mode})",
+                f"({spec['where']})",
+                f"({extra_sql})",
+            ]
+            where_params: list[Any] = [ex, ex] + list(extra_params)
+            if sess_sql:
+                where_parts.append(f"({sess_sql})")
+                where_params.extend(sess_params)
+            if pol_main:
+                where_parts.append(f"({pol_main})")
+                where_params.extend(pol_main_params)
             sql = (
                 f"SELECT {spec['select']}, MATCH({spec['tok_col']}) AGAINST(? IN {mode}) AS _s "
                 f"FROM {spec['table']} "
-                f"WHERE MATCH({spec['tok_col']}) AGAINST(? IN {mode}) AND ({spec['where']}) "
-                f"AND ({extra_sql}) ORDER BY _s DESC LIMIT ?"
+                f"WHERE " + " AND ".join(where_parts) + " ORDER BY _s DESC LIMIT ?"
             )
             # ★ 不吞异常：让 search() 记进 degraded_routes（DESIGN.md #16）
-            return self._r._db.query(sql, (ex, ex) + extra_params + (limit,), readonly=True)
+            return self._r._db.query(sql, tuple(where_params) + (limit,), readonly=True)
 
         rows = _rows(expr)
         # ★ A4：剪枝后 0 命中 ⇒ 用未剪表达式再打一次（NL 是秒级，LIKE 是秒~十几秒）
@@ -658,7 +711,7 @@ class OmnibusSearcher:
         return out
 
     def _phrase(self, source: str, query: str, limit: int,
-                in_session: str = "") -> list[OmnibusHit]:
+                in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
         """精确子串路 —— 把 n-gram 倒排当 q-gram 过滤器用（DESIGN #31 档 1）。
 
         原理：索引侧是 unigram + bigram，**相邻的 bigram 序列就等于原字符串**。
@@ -684,18 +737,27 @@ class OmnibusSearcher:
         phrase = '"' + " ".join(toks) + '"'
         fts_table = spec.get("fts_table")
         sess_sql, sess_params = self._session_extra(source, in_session)
+        pol_sql, pol_params = _policy_for(source, policy_ctx, "m")
         if fts_table:
             col = spec["tok_col"]
-            if sess_sql:
+            if sess_sql or pol_sql:
                 # 同 _fulltext：侧表没有 session_id，限定必须进 JOIN
+                cond_parts: list[str] = []
+                cond_params: list[Any] = []
+                if sess_sql:
+                    cond_parts.append("(m." + sess_sql + ")")
+                    cond_params.extend(sess_params)
+                if pol_sql:
+                    cond_parts.append("(" + pol_sql + ")")
+                    cond_params.extend(pol_params)
                 sql = ("SELECT f.guid, MATCH(f." + col + ")"
                        " AGAINST(? IN BOOLEAN MODE) AS _s "
                        "FROM " + fts_table + " f "
                        "JOIN " + spec["table"] + " m ON m.guid = f.guid "
                        "WHERE MATCH(f." + col + ") AGAINST(? IN BOOLEAN MODE) "
-                       "AND (m." + sess_sql + ") "
+                       "AND " + " AND ".join(cond_parts) + " "
                        "ORDER BY _s DESC LIMIT ?")
-                rows = self._r._db.query(sql, (phrase, phrase) + sess_params + (limit,),
+                rows = self._r._db.query(sql, (phrase, phrase) + tuple(cond_params) + (limit,),
                                           readonly=True)
             else:
                 sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) AS _s "
@@ -744,7 +806,7 @@ class OmnibusSearcher:
         return out
 
     def _like(self, source: str, query: str, limit: int,
-              in_session: str = "") -> list[OmnibusHit]:
+              in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
         """字面兜底路 —— **保留，但退出排序**（DESIGN.md #14）。
 
         保留的真实理由（实测得出，别再写错）：
@@ -766,13 +828,20 @@ class OmnibusSearcher:
         if not query.strip():
             return []
         extra_sql, extra_params = self._source_extra(source, in_session)
+        pol_sql, pol_params = _policy_for(source, policy_ctx, spec["table"])
+        cond_sql = ""
+        cond_params: list[Any] = []
+        if pol_sql:
+            cond_sql = " AND (" + pol_sql + ")"
+            cond_params = list(pol_params)
         sql = (
             f"SELECT {spec['select']} FROM {spec['table']} "
             f"WHERE {spec['text_col']} LIKE ? ESCAPE '\\\\' AND ({spec['where']}) "
-            f"AND ({extra_sql}) ORDER BY {spec['id_col']} DESC LIMIT ?"
+            f"AND ({extra_sql}){cond_sql} ORDER BY {spec['id_col']} DESC LIMIT ?"
         )
         rows = self._r._db.query(
-            sql, (f"%{escape_like(query)}%",) + extra_params + (limit,), readonly=True
+            sql, (f"%{escape_like(query)}%",) + tuple(extra_params) + tuple(cond_params) + (limit,),
+            readonly=True
         )
         out = []
         for row in rows:
@@ -802,6 +871,7 @@ class OmnibusSearcher:
         in_session: str = "",
         my_session: str = "",
         in_context: str = "",
+        archived: str = "",
     ) -> dict[str, Any]:
         """三路 × 多源，归一化融合。
 
@@ -824,6 +894,39 @@ class OmnibusSearcher:
         mds = [m for m in (modes or DEFAULT_MODES) if m in WEIGHTS]
         notes: list[str] = []
         per_route_n = int(per_source_limit or limit)
+        cfg = getattr(self._r, "_cfg", None)
+        archive_mode = resolve_archived_mode(archived, cfg) if cfg is not None else "include"
+        explicit_session = (in_session or "").strip()
+        archive_index = None
+        subagent = None
+        policy_ctx: Any = None
+        if cfg is not None:
+            archive_index = get_archive_index(cfg)
+            archive_index.refresh()
+            subagent = subagent_keys(getattr(self._r, "_db", None),
+                                     getattr(cfg, "sessions_path", None))
+            for w in archive_index.warnings():
+                notes.append("⚠ 归档名单警告: " + w)
+            if explicit_session:
+                note = explicit_target_note(archive_index, explicit_session,
+                                            db=getattr(self._r, "_db", None),
+                                            subagent=subagent)
+                if note:
+                    notes.append(note)
+            else:
+                policy_ctx = (archive_mode, archive_index, subagent)
+                has_session_sources = any(s in ("messages", "compactions") for s in srcs)
+                if not has_session_sources:
+                    pass
+                elif archive_mode == "only":
+                    notes.append("归档口径 archived=only：仅检索已归档会话；subagent 始终排除")
+                elif archive_mode == "include":
+                    notes.append("归档口径 archived=include：含已归档会话；subagent 始终排除")
+                else:
+                    notes.append(
+                        "归档口径 archived=exclude：已排除现行 home 的 %d 个已归档会话"
+                        "与 %d 个 subagent 会话"
+                        % (len(archive_index.current_archived), len(subagent.bare)))
         # ★ 限定到一场会话时，每路取数不能还是 limit：域小 ⇒ 多取几乎不花钱，
         #   少取却会把正确答案挡在池外。实测（2026-11-28）：一条整句查询在该场内的
         #   融合排名是第 7~8 名 ⇒ limit=5 时**永远取不到**，取到 20 才稳。
@@ -881,18 +984,20 @@ class OmnibusSearcher:
                 plan = []
                 if "vector" in mds and emb is not None:
                     plan.append(("vector",
-                                 lambda s=src: self._vec(s, emb, per_n, in_session)))
+                                 lambda s=src, p=policy_ctx: self._vec(
+                                     s, emb, per_n, in_session, p)))
                 if "fulltext" in mds:
                     plan.append(("fulltext",
-                                 lambda s=src: self._fulltext(s, query, per_n,
-                                                              diag.setdefault(s, {}),
-                                                              in_session)))
+                                 lambda s=src, p=policy_ctx: self._fulltext(
+                                     s, query, per_n, diag.setdefault(s, {}), in_session, p)))
                 if "phrase" in mds and src == "messages":
                     plan.append(("phrase",
-                                 lambda s=src: self._phrase(s, query, per_n, in_session)))
+                                 lambda s=src, p=policy_ctx: self._phrase(
+                                     s, query, per_n, in_session, p)))
                 if "like" in mds and with_like:
                     plan.append(("like",
-                                 lambda s=src: self._like(s, query, per_n, in_session)))
+                                 lambda s=src, p=policy_ctx: self._like(
+                                     s, query, per_n, in_session, p)))
                 for mode, fn in plan:
                     # ★ 逐路捕获（#16）：某一路挂了要**说出来**，不能静默返回 0 命中。
                     #   实测风险：桥持一条长连接，WSL relay 抖一次就可能废掉它 ——
@@ -921,7 +1026,8 @@ class OmnibusSearcher:
                 per_route.get((src, "fulltext")) for src in srcs):
             for src in srcs:
                 try:
-                    per_route[(src, "like")] = self._like(src, query, per_route_n)
+                    per_route[(src, "like")] = self._like(
+                        src, query, per_route_n, "", policy_ctx)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("omnibus route failed (%s/like): %s", src, exc)
                     degraded.append({"source": src, "route": "like",
@@ -994,6 +1100,23 @@ class OmnibusSearcher:
                         boosted += 1
                 if boosted:
                     notes.append("同工作区加权 ×%.2f：%d 条" % (WORKSPACE_BOOST, boosted))
+
+        # ── 归档 / subagent 标记（include / only 模式或显式指定时可见）──
+        if archive_index is not None:
+            db_for_status = getattr(self._r, "_db", None)
+            for h in merged.values():
+                if h.source not in ("messages", "compactions"):
+                    continue
+                key = "session_id" if h.source == "messages" else "dsh_session"
+                sid = str((h.meta or {}).get(key) or "")
+                if not sid:
+                    continue
+                if explicit_session:
+                    h.meta["archived"] = bool(
+                        archive_index.status(sid, db=db_for_status).archived)
+                else:
+                    h.meta["archived"] = archive_index.is_archived_current(sid)
+                h.meta["subagent"] = bool(subagent.contains(sid)) if subagent is not None else False
 
         ranked = sorted(merged.values(), key=lambda x: -x.score)
 
@@ -1070,6 +1193,12 @@ class OmnibusSearcher:
             #   这次误伤的全部损失原本都是静默的 —— 剪枝必须在第一眼被看到。
             "query_terms": diag,
             "rerank": rr_info,
+            "archived": {
+                "mode": archive_mode,
+                "current_home_archived": len(archive_index.current_archived)
+                if archive_index is not None else 0,
+                "subagent": len(subagent.bare) if subagent is not None else 0,
+            },
         }
         if degraded:
             notes.append("⚠ 有 %d 条检索路失败（结果可能不全）：%s"
@@ -1108,7 +1237,12 @@ def format_hits(result: dict[str, Any]) -> str:
     for i, h in enumerate(hits, 1):
         meta = h.meta
         tag = "/".join(h.matched_by)
-        lines.append(f"[{i}] 「{label_of[h.source]}」score={h.score:.3f} 路由={tag}")
+        flags = ""
+        if meta.get("archived"):
+            flags += " [已归档]"
+        if meta.get("subagent"):
+            flags += " [子智能体]"
+        lines.append(f"[{i}] 「{label_of[h.source]}」score={h.score:.3f} 路由={tag}{flags}")
         if h.source == "messages":
             # ★ 必须给出**完整 guid**：调用方下一步就是 message_neighbors(guid)，
             #   只显示 session_id 等于给了结果却接不上下一步（2026-10-25 实测踩到）。

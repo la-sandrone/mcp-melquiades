@@ -160,6 +160,9 @@ dsh:
   harness_dir: /path/to/deepseek-harness
   home: ""          # 留空 = 由 harness_dir + DSH_VERSION 派生；填值则覆盖（逃生口）
   sessions_dir: sessions
+  # 检索默认排除 DSH 已归档会话（workspace 领域 global.archivedSessionIds）。
+  # false ⇒ 默认 include；但 subagent 子智能体会话始终排除。
+  exclude_archived_sessions: true
   harvest_enabled: true
   scan_interval_sec: 60
   startup_scan_enabled: true

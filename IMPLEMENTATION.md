@@ -237,20 +237,20 @@ cd <project-root>
 export PYTHONPATH=.
 
 # 建表 + 向量列（幂等）
-~/ai-services/bin/python -m melquiades.cli ensure-tables
+<venv>/bin/python -m melquiades.cli ensure-tables
 
 # 首扫（全量，手动跑一次；**不进 MCP 启动路径**）
-~/ai-services/bin/python -m melquiades.cli harvest --backfill
+<venv>/bin/python -m melquiades.cli harvest --backfill
 
 # 单轮增量
-~/ai-services/bin/python -m melquiades.cli harvest
+<venv>/bin/python -m melquiades.cli harvest
 
 # 状态（游标 / 档案数 / 最近收割）
-~/ai-services/bin/python -m melquiades.cli status --logs 5
+<venv>/bin/python -m melquiades.cli status --logs 5
 
 # 回填历史（幂等，可断点续跑）
-~/ai-services/bin/python -m melquiades.cli backfill all
-~/ai-services/bin/python -m melquiades.cli backfill embedding --table dsh_compaction
+<venv>/bin/python -m melquiades.cli backfill all
+<venv>/bin/python -m melquiades.cli backfill embedding --table dsh_compaction
 ```
 
 MCP 工具（7 个）：

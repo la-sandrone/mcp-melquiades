@@ -8,12 +8,12 @@
 >
 > 复跑入口：
 > ```bash
-> /home/Castorice/ai-services/bin/python3 tools/bench_search.py --build      # 重建金标
-> /home/Castorice/ai-services/bin/python3 tools/bench_search.py --legacy     # 改造前口径
-> /home/Castorice/ai-services/bin/python3 tools/bench_search.py             # 现口径
-> /home/Castorice/ai-services/bin/python3 tools/bench_search.py --precision --legacy
-> /home/Castorice/ai-services/bin/python3 tools/bench_search.py --precision
-> /home/Castorice/ai-services/bin/python3 -m pytest tests/test_tokenizer.py -q
+> <venv>/bin/python3 tools/bench_search.py --build      # 重建金标
+> <venv>/bin/python3 tools/bench_search.py --legacy     # 改造前口径
+> <venv>/bin/python3 tools/bench_search.py             # 现口径
+> <venv>/bin/python3 tools/bench_search.py --precision --legacy
+> <venv>/bin/python3 tools/bench_search.py --precision
+> <venv>/bin/python3 -m pytest tests/test_tokenizer.py -q
 > ```
 
 ---

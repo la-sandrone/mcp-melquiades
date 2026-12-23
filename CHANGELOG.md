@@ -5,6 +5,53 @@
 
 ---
 
+## 2026-12-23 — 检索默认排除已归档会话与 subagent 子会话（`archived` 口径）
+
+### 动机
+
+DSH 的 workspace 领域 v2 把已归档会话 id 存在 `global.archivedSessionIds`（官方判定：
+`ctx.workspaceRegistry.archivedSessionIds`；`list_session` 默认排除，Web 侧栏搜索默认隐藏）。
+但官方 `session-query` 引擎本身不按归档过滤——T19 接管后 `session_search` 与 melquiades
+的 MCP 搜索都会把归档旧版一起召回。实测当前库 979,817 行消息中 707,596 行（72.2%）属于
+119 个已归档会话（120 个归档 id，占现行 home 295 个会话目录的 40.7%）；用户用分叉对话
+改内容后归档旧版，默认搜索因此被陈旧版本占满。另外官方 `list_session` 还排除 subagent 会话，
+而我们的 `dsh_message` 搜索此前不排（80 个裸 UUID 子智能体会话）。
+
+### 变更
+
+- 新增 `melquiades/session_policy.py`：读取各 home `storages/workspace.json`（校验
+  `unit.name=workspace`、`version=2`；mtime/size 变化重读；解析失败或版本不符进 warnings）；
+  `archivedSessionIds` 规范成 `session-<uuid>`；识别 subagent 会话（游标日志目录名为裸 UUID；
+  实测 80/80 与会话头 `origin=subagent` 一致）；提供 SQL 过滤片段与 `archived` 模式解析。
+- 多 home 口径：全局检索以**现行 live home** 的归档名单为基准；显式点 id 时按其所属 home
+  （游标 log_path → home）判定；找不到才回落现行 home。
+- 配置新增 `dsh.exclude_archived_sessions: true`（`config.yaml` / `config.example.yaml` /
+  `DshConfig`，坏类型抛 ValueError）；false 时默认改 `include`，但 subagent 始终排除。
+- `omnia_search` / `session_grep_quote` / `archive_find` 新增 `archived` 参数：
+  `exclude`（默认，按配置）/ `include` / `only`；过滤在 SQL LIMIT 之前（侧表路补 JOIN 主表），
+  命中标注 `[已归档]` / `[子智能体]`，输出显示口径计数或归档名单警告。
+- 显式按 id 访问（`in_session=`、`session=`、`record_id=`、`guid=`、T19 `searchEvents`）仍放行，
+  返回顶部明确提示「该会话已归档（内容很可能过时）」或「subagent」；`archive_expand/fetch`、
+  `archive_list`、`compaction_grep`、`message_neighbors` 同步带提示。
+- T19 HTTP 桥 `/session-query/sessions` 在调用后端前按配置过滤 `allowedSessionIds`（归档 +
+  subagent）；`/session-query/events` 显式会话放行。draftpad 不排除（跨会话知识账本）。
+- T19 插件把 `session_ids` 过滤器转成 `explicitSessionIds` 传给桥；桥对这些显式点名的会话放行，
+  并把「已归档，内容很可能过时」作为 snippet 前缀输出（DSH 官方工具输出 schema 没有 notes 位）。
+- 没有把归档状态复制进 MariaDB（不造第二真相源）；归档名单不可读时只在结果中警告，不静默当空。
+
+### 验证
+
+- 新增 `tests/test_session_policy.py`（11 项）并跑全量 pytest（139 passed）；
+- 实库只读实测：`archive_find(archived=exclude)` 16 条命中 0 条归档会话，`include` 4 条归档，
+  `only` 7/7 全归档；`session_grep_quote` exclude 扫描 176 文件（排除 120 归档 + 75 subagent），
+  include 296 文件；`omnia_search` 三模式命中分布正确；桥过滤保留主会话、剔除归档与 subagent。
+- DSH 重启后复验（2026-12-23 19:25）：新桥进程启动，现行 home 归档集合 121 个；
+  `POST /session-query/sessions` 对纯归档 allowed 集合返回空，带 `explicitSessionIds` 返回 1 条
+  且 snippet 带归档前缀；`/events` 显式归档返回命中并带前缀；MCP 各工具与 `session_search`
+  默认结果均未见已归档会话。
+
+---
+
 ## 2026-12-16 — T19：MariaDB 接管 DSH `sessionQuery` 搜索（新增侧表 `dsh_event_surface` + HTTP 桥端点 + DSH 插件）
 
 ### 动机
@@ -385,7 +432,7 @@ agent 连查三次全空，最后靠解压原始日志 `grep` 才找到。真相
 - 新增 `pyrightconfig.json`：`include` = `melquiades/` `tools/` `tests/` `download_models.py`；
   `exclude` = `_backup/` `plugins/` `logs/`；`typeCheckingMode: off` —— **只要导航，不接管类型检查**，
   免得给一个跑得好好的仓塞进几百条无关报错。
-- `venv` 钉 `~/ai-services`：启动器 `mcp服务.toml` 里 `vpy = ${va}/bin/python3`、
+- `venv` 钉 `<venv-dir>`：启动器 `mcp服务.toml` 里 `vpy = ${va}/bin/python3`、
   `va = ${home}/ai-services`，服务本就跑在这个 venv 上。**类型检查与运行时必须指同一解释器**，
   否则会出现「编辑器说有、跑起来说没装」。
 - `.gitignore` 加 `.pyright/`（防御性：当前实测未生成该目录）。

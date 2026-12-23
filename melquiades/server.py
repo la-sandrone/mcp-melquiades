@@ -34,6 +34,13 @@ from melquiades.retrieval import (
 )
 from melquiades.schema import ensure_all_vectors
 from melquiades.event_surface import ensure_event_surface_table
+from melquiades.session_policy import (
+    build_source_policy_sql,
+    explicit_target_note,
+    get_archive_index,
+    resolve_archived_mode,
+    subagent_keys,
+)
 from melquiades.sqlguard import COLS_COMPACTION, COLS_DRAFTPAD, SqlGuardError
 from melquiades.tokenizer import tokenize
 from melquiades.omnibus import (
@@ -59,6 +66,35 @@ _retriever: Optional[Retriever] = None
 _store: Optional[HarvestStore] = None
 _runner: Optional[HarvestRunner] = None
 _bridge: Optional[object] = None   # HTTP 桥的 HTTPServer 句柄（见 _start_http_bridge）
+
+
+def _archive_context(db=None, cfg=None):
+    """取 (SessionArchiveIndex, SubagentKeys)；缺 cfg/db 时返回 None。"""
+    cfg = _cfg if cfg is None else cfg
+    db = _db if db is None else db
+    if cfg is None or db is None:
+        return None
+    idx = get_archive_index(cfg)
+    idx.refresh()
+    sub = subagent_keys(db, getattr(cfg, "sessions_path", None))
+    return idx, sub
+
+
+def _archive_note(session_id: str, db=None, cfg=None) -> str:
+    """显式按 id 访问已归档 / subagent 会话时的提示。"""
+    ctx = _archive_context(db, cfg)
+    if ctx is None:
+        return ""
+    idx, sub = ctx
+    parts = []
+    note = explicit_target_note(idx, session_id, db=(db if db is not None else _db),
+                                subagent=sub)
+    if note:
+        parts.append(note)
+    warn = idx.warnings()
+    if warn:
+        parts.append("⚠ 归档名单警告: " + "；".join(warn))
+    return "\n".join(parts)
 
 # ── 词表（SKOS 同义词环）缓存 ──
 # 写入路径每次都要拿"现有标签"来比近邻，而全量标签要从 1000+ 行 draftpad 现算。
@@ -231,6 +267,18 @@ def _uncertainty_hint(res) -> str:
     return "\n".join(out)
 
 
+def _archived_tag(session_id: str) -> str:
+    """当前 home 归档集合标签（显式/含归档模式的结果标注）。"""
+    if _cfg is None or not (session_id or "").strip():
+        return ""
+    try:
+        idx = get_archive_index(_cfg)
+        idx.refresh()
+        return " [已归档]" if idx.is_archived_current(session_id) else ""
+    except Exception:  # noqa: BLE001 —— 标注失败不影响 hit 本身
+        return ""
+
+
 def _fmt_hits(res, limit_note: str = "", kind: str = "draftpad") -> str:
     """把 FindResult 格式化为人类可读文本（含口径说明）。"""
     if res.empty:
@@ -256,6 +304,7 @@ def _fmt_hits(res, limit_note: str = "", kind: str = "draftpad") -> str:
                 f"\n[{i}] id={h.id} score={h.score:.3f} sim={h.raw_score:.3f}{rr} "
                 f"路={h.match_type} 会话={h.session_id or '-'} turn={h.turn_no} "
                 f"遮蔽={h.shadowed_count}条/{h.shadowed_tokens}tok 时间={when}"
+                + _archived_tag(h.session_id or "")
             )
         else:
             tags = ",".join(h.tags) if h.tags else "-"
@@ -627,10 +676,12 @@ def _archive_find_impl(query: str, mode: str, limit: int, condition: str,
 
 @mcp.tool(
     description=(
-        "archive_find(query:str?, mode:str?, limit:int?, condition:str?, condition_params:list?, session:str?, rerank:bool?, expand:bool?)→ 检索 DSH 压缩档案（上下文被压缩时产生的摘要）。\n\n"
+        "archive_find(query:str?, mode:str?, limit:int?, condition:str?, condition_params:list?, session:str?, rerank:bool?, expand:bool?, archived:str?)→ 检索 DSH 压缩档案（上下文被压缩时产生的摘要）。\n\n"
         "检索 DSH 压缩档案（上下文被压缩时产生的摘要）。\n\n"
         "用途: 找回'刚被压掉/之前聊过'的内容。\n"
         "参数: query / mode / limit / condition / rerank / expand —— 同 draftpad_find；\n"
+        "      archived: exclude(默认，按配置) / include / only —— 是否包含 DSH 已归档会话\n"
+        "                的压缩档案（与「压缩档案」本身不是一回事）；显式 session= 时按指定会话返回并提示。\n"
         "      session: 只看某个会话的压缩档案。传裸 uuid 或 session-<uuid>"
         " 均可（前缀自动剥）；\"current\" 需进程环境有 $DSH_SESSION_ID"
         "——MCP 常驻进程通常没有，请先 bash `echo $DSH_SESSION_ID` 再原样传入。\n"
@@ -650,12 +701,17 @@ def _archive_find_impl(query: str, mode: str, limit: int, condition: str,
 def archive_find(query: str = "", mode: str = MODE_AUTO, limit: int = 0,
                  condition: str = "", condition_params: Optional[list] = None,
                  session: str = "", rerank: Optional[bool] = None,
-                 expand: Optional[bool] = None) -> str:
+                 expand: Optional[bool] = None, archived: str = "") -> str:
     assert _cfg is not None
+    try:
+        archive_mode = resolve_archived_mode(archived, _cfg)
+    except ValueError as exc:
+        return f"ERROR: {exc}"
     default_n = (_cfg.search.semantic_default_limit if mode == MODE_VECTOR
                  else _cfg.draftpad.find_default_limit)
     n = int(limit or default_n)
     n = max(1, min(n, _cfg.draftpad.find_max_limit))
+    note = ""
     if session:
         raw = session.strip()
         if raw == "current":
@@ -678,9 +734,35 @@ def archive_find(query: str = "", mode: str = MODE_AUTO, limit: int = 0,
             cond = f"({condition}) AND ({cond})"
             cparams = list(condition_params or []) + cparams
         condition, condition_params = cond, cparams
+        full_sid = sid if sid.startswith("session-") else "session-" + sid
+        note = _archive_note(full_sid)
+    else:
+        ctx = _archive_context()
+        if ctx is not None:
+            idx, sub = ctx
+            pol_sql, pol_params = build_source_policy_sql(
+                "compactions", archive_mode, "", idx, sub)
+            if pol_sql:
+                if condition.strip():
+                    condition = f"({condition}) AND ({pol_sql})"
+                    condition_params = list(condition_params or []) + list(pol_params)
+                else:
+                    condition = pol_sql
+                    condition_params = list(pol_params)
+            warn = idx.warnings()
+            if warn:
+                note = "⚠ 归档名单警告: " + "；".join(warn)
+            if archive_mode == "exclude":
+                extra = (f"归档口径 archived=exclude：已排除现行 home 的 "
+                         f"{len(idx.current_archived)} 个已归档会话与 {len(sub.bare)} 个 subagent 会话")
+                note = (note + "\n" + extra) if note else extra
+            elif archive_mode in ("include", "only"):
+                extra = f"归档口径 archived={archive_mode}（subagent 始终排除）"
+                note = (note + "\n" + extra) if note else extra
     try:
-        return _archive_find_impl(query, mode, n, condition, condition_params,
-                                  rerank, expand)
+        out = _archive_find_impl(query, mode, n, condition, condition_params,
+                                 rerank, expand)
+        return (note + "\n\n" + out) if note else out
     except SqlGuardError as exc:
         return f"REJECTED: {exc}"
     except Exception as exc:
@@ -718,7 +800,7 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
 
 @mcp.tool(
     description=(
-        "session_grep_quote(query:str?, session:str?, limit:int?, per_session:int?, max_files:int?, my_session:str?)→ 按**原话**在会话原文里搜 —— 字符级子串，不经分词、不经排序、不查检索库。\n\n"
+        "session_grep_quote(query:str?, session:str?, limit:int?, per_session:int?, max_files:int?, my_session:str?, archived:str?)→ 按**原话**在会话原文里搜 —— 字符级子串，不经分词、不经排序、不查检索库。\n\n"
         "按**原话**在会话原文里搜 —— 字符级子串，不经分词、不经排序、不查检索库。\n\n"
         "★ 什么时候用它: 用户给的是**一整句引文**——带引号、带标点、或者「他之前说过…」"
         "这种回忆。这类查询在排序路上是结构性劣势，实测：整句切成 14 个 token ⇒"
@@ -741,6 +823,8 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
         "「当前这场」会因为你把引文写进工具调用而命中暴涨，一上来就把 limit 吃满"
         "（实测 12 条全来自当前的自己），别的场连被扫到的机会都没有。\n"
         "  max_files:   只扫最近的 N 个文件（0 = 全部），用于快速试探。\n"
+        "  archived:    exclude（默认，按配置）/ include / only —— 是否扫描 DSH 已归档会话日志；"
+        "subagent 子智能体会话始终排除，显式 session= 可按 id 搜并提示归档状态。\n"
         "  my_session:  你自己是哪一场（可不传）。传了它就把本场的命中**排到最后**并"
         "标注「（本场）」—— 你自己刚写的那些，通常不是你正在找的东西。\n\n"
         "返回: 按会话分组，每场标出**有没有压缩档案**（没有就说明 compaction_grep 必然"
@@ -752,26 +836,80 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
 )
 def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
                per_session: int = 3, max_files: int = 0,
-               my_session: str = "") -> str:
+               my_session: str = "", archived: str = "") -> str:
     assert _cfg is not None
     from melquiades.harvest.runner import discover_session_logs
     from melquiades.quote import MIN_QUOTE_CHARS, group_by_session, scan_logs
+    from melquiades.harvest.reader import session_id_from_path
 
     if not (query or "").strip():
         return strict.card(session_grep_quote, missing=["query"],
                            note="query 要一整句**原话**（≥4 个有效字符，标点无关）。",
                            hint="只有两三个词的概念查询走 omnia_search；引文/整句走本工具。")
 
+    try:
+        archive_mode = resolve_archived_mode(archived, _cfg)
+    except ValueError as exc:
+        return f"ERROR: {exc}"
+
     logs = discover_session_logs(_cfg.sessions_path)
     if not logs:
         return (f"NOT_FOUND: 会话目录为空或不存在: {_cfg.sessions_path}"
                 "（path 由 config 的 dsh_home 派生，先检查 DSH_VERSION）")
+
+    ctx = _archive_context()
+    idx, sub = ctx if ctx is not None else (None, None)
+    prefix_lines: list[str] = []
+    if idx is not None:
+        warn = idx.warnings()
+        if warn:
+            prefix_lines.append("⚠ 归档名单警告: " + "；".join(warn))
 
     if (session or "").strip():
         logs = _resolve_session_logs(session, logs)
         if not logs:
             return (f"NOT_FOUND: 当前 live domus 里没有会话 {session!r}。"
                     "活着的会话才会出现在这里；旧 domus 与 backups/ 不在扫描域内。")
+        if idx is not None:
+            key = session_id_from_path(logs[0])
+            full = ("session-" + key) if key and not key.startswith("session-") else key
+            note = _archive_note(full)
+            if note:
+                prefix_lines.append(note)
+    elif idx is not None and sub is not None:
+        kept: list[str] = []
+        n_arch_skip = 0
+        n_sub_skip = 0
+        n_other_skip = 0
+        for path in logs:
+            key = session_id_from_path(path)
+            is_sub = bool(key) and sub.contains(key)
+            is_arch = bool(key) and ("session-" + key) in idx.current_archived
+            if is_sub:
+                n_sub_skip += 1
+                continue
+            if archive_mode == "exclude" and is_arch:
+                n_arch_skip += 1
+                continue
+            if archive_mode == "only" and not is_arch:
+                n_other_skip += 1
+                continue
+            kept.append(path)
+        logs = kept
+        if archive_mode == "exclude":
+            prefix_lines.append(
+                f"归档口径 archived=exclude：已排除已归档 {n_arch_skip} 个、"
+                f"subagent {n_sub_skip} 个会话日志")
+        elif archive_mode == "only":
+            prefix_lines.append(
+                f"归档口径 archived=only：仅扫描已归档日志（跳过未归档 {n_other_skip} 个、"
+                f"subagent {n_sub_skip} 个）")
+        else:
+            prefix_lines.append(
+                f"归档口径 archived=include：含已归档会话；已排除 subagent {n_sub_skip} 个")
+        if not logs:
+            return "\n".join(prefix_lines + [
+                f"未命中：按归档口径过滤后当前 home 没有可扫描的会话日志（{_cfg.sessions_path}）。"])
 
     try:
         hits, stats = scan_logs(logs, query, limit=max(1, int(limit)),
@@ -791,7 +929,8 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
             bona = (f"\n⚠ 其中 {stats.files_failed} 个文件读取失败 —— "
                     "这些地方**没扫过**，不要当成「没有」。")
         errs = ("\n" + "\n".join("  · " + e for e in stats.errors[:5])) if stats.errors else ""
-        return (f"未命中（{scope}）{bona}{errs}\n"
+        prefix = ("\n".join(prefix_lines) + "\n") if prefix_lines else ""
+        return (prefix + f"未命中（{scope}）{bona}{errs}\n"
                 "⇒ 这是**扫过之后**的没有：标点无关，覆盖全部 live 会话。"
                 "若仍觉得不对，先查是不是记错了字（同音/近形），再用 omnia_search 走语义路。")
 
@@ -820,7 +959,8 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
     if mine:
         groups = [g for g in groups if not g[0].startswith(mine)] + \
                  [g for g in groups if g[0].startswith(mine)]
-    out = [f"命中 {len(hits)} 条 / {len(groups)} 场会话（每场最多显示 {max(1, int(per_session))} 条；{scope}）"]
+    out = list(prefix_lines) + [
+        f"命中 {len(hits)} 条 / {len(groups)} 场会话（每场最多显示 {max(1, int(per_session))} 条；{scope}）"]
     for i, (sid, rows) in enumerate(groups, 1):
         tag = "（本场）" if mine and sid.startswith(mine) else ""
         out.append(f"\n[{i}] {sid}{tag}（{len(rows)} 条）")
@@ -841,7 +981,7 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
 
 @mcp.tool(
     description=(
-        "omnia_search(query:str?, limit:int?, sources:str?, modes:str?…)→ 跨源统一检索：草稿纸 + 会话正文 + 压缩摘要（omnia = 全部来源；拉丁 omnia 即「一切」）\n\n"
+        "omnia_search(query:str?, limit:int?, sources:str?, modes:str?, archived:str?…)→ 跨源统一检索：草稿纸 + 会话正文 + 压缩摘要（omnia = 全部来源；拉丁 omnia 即「一切」）\n\n"
         "跨源统一检索：一次调用同时搜【草稿纸 + 会话正文 + 压缩摘要】，"
         "每个源按其能力走 向量 + FULLTEXT + LIKE，归一化后融合排序。\n\n"
         "用途: 找『以前在哪儿写过/聊过 X』，而不确定它落在草稿纸、会话记录、\n"
@@ -879,6 +1019,8 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
         "                      于是「你越讨论某词，越搜不到它的历史」——查询的前几名常常\n"
         "                      是几十秒前你自己写下的文字（实测 2026-11-10）。\n"
         "                      exclude 有护栏：全被排除时回退并明说「命中都在你上下文里」。\n\n"
+        "  archived:         exclude（默认，按配置）/ include / only —— DSH 已归档会话口径；\n"
+        "                    subagent 子智能体会话始终排除。显式 in_session 可搜已归档会话并提示过时。\n\n"
         "能力边界（必须知道，否则会误判『库里没有』）:\n"
         "  · 会话正文（dsh_message）**没有向量列**，该源只走全文+LIKE；\n"
         "    语义（模糊）召回由草稿纸与压缩摘要承担。\n"
@@ -899,7 +1041,7 @@ def omnia_search(query: str = "", limit: int = 5, sources: str = "",
                  modes: str = "", per_source_limit: int = 0,
                  workspace: str = "", cwd: str = "",
                  in_session: str = "", my_session: str = "",
-                 in_context: str = "", session: str = "") -> str:
+                 in_context: str = "", session: str = "", archived: str = "") -> str:
     # ★ 防呆（不是兼容别名）：旧参数 session 已删除。
     #   放在最前面：参数错误不该取决于服务是否就绪。
     #   实测过一种更坏的情形：客户端把不认识的参数**静默丢掉**，于是
@@ -928,6 +1070,7 @@ def omnia_search(query: str = "", limit: int = 5, sources: str = "",
             in_session=(in_session or "").strip(),
             my_session=(my_session or "").strip(),
             in_context=(in_context or "").strip(),
+            archived=(archived or "").strip(),
         )
         text = omnia_format(res)
         # ★ 误用护栏：my_session 传成别人的会话时，「窗口内后置」会标错对象。
@@ -944,7 +1087,7 @@ def omnia_search(query: str = "", limit: int = 5, sources: str = "",
 
 
 def _message_neighbors_text(db, guid: str = "", before: int = 3, after: int = 3,
-                          max_chars: int = 1200) -> str:
+                          max_chars: int = 1200, cfg=None) -> str:
     """按 guid 取一条会话正文并展开前后 N 条。**纯逻辑，db 由调用方给**。
 
     为什么带 db 参数而不是读模块全局 `_db`：
@@ -1006,7 +1149,8 @@ def _message_neighbors_text(db, guid: str = "", before: int = 3, after: int = 3,
         label = _mi.get(head["session_id"]).describe()
     except Exception:  # noqa: BLE001 —— 元信息失败不能拖垮 context
         pass
-    lines = [
+    note = _archive_note(sid, db=db, cfg=cfg)
+    lines = ([note, ""] if note else []) + [
         f"会话 {label} · 目标 L{target} · "
         f"取回 {len(rows)} 条（前 {len(back) - 1} / 后 {len(fwd)}）",
         "",
@@ -1108,6 +1252,9 @@ def archive_expand(record_id: int, with_excerpts: bool = False) -> str:
             out.append("## L3 防漏网层：本条未抽到"
                        "（被遮蔽事件不在收割批次内，seq_index 不可见）"
                        " —— 回查原文请用 compaction_grep / archive_fetch 按 seq 取")
+    note = _archive_note(row.get("dsh_session") or "")
+    if note:
+        out = [note, ""] + out
     return "\n".join(out)
 
 
@@ -1142,6 +1289,8 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         "FROM dsh_compaction WHERE id=?", (int(record_id),))
     if row is None:
         return f"NOT_FOUND: 压缩档案 id={record_id} 不存在"
+    note = _archive_note(row.get("dsh_session") or "")
+    note_prefix = (note + "\n\n") if note else ""
 
     # ── 路线 A（优先）：v2 的 guid 指针 —— 从 dsh_message 取，不碰源日志 ──
     #    为什么优先：v1 的两条依赖都会断 —— seq 会因官方 v3→v4 迁移重编号，
@@ -1191,7 +1340,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         if len(body) > max_chars:
             tail = (f"\n\n…（已截断：原文共 {len(body)} 字符，此处显示前 {max_chars}；"
                     f"调大 max_chars 取更多）")
-        return head + body[:max_chars] + tail
+        return note_prefix + head + body[:max_chars] + tail
 
     # ── 路线 B（回退）：v1 的 seq 指针 + 读源日志 ──
     from melquiades.harvest.extract import event_full_text
@@ -1231,7 +1380,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         # 截断必须可见（不静默）—— 否则会像"只看到第一个 ContentBlock"那样误判原文缺失
         tail = (f"\n\n…（已截断：原文共 {len(body)} 字符，此处显示前 {max_chars}；"
                 f"调大 max_chars 取更多）")
-    return head + body[:max_chars] + tail
+    return note_prefix + head + body[:max_chars] + tail
 
 
 @mcp.tool(
@@ -1358,6 +1507,12 @@ def compaction_grep(record_id: int = 0, query: str = "", limit: int = 5,
                   f"（{cover_pct:.1f}%{seqs_txt}）；其余 {total_ev - covered} 条"
                   "**不在档案里**（未被压缩 / 压缩点之外），本工具看不到。")
 
+    target_sid = sid or str(rows[0].get("dsh_session") or "")
+    if target_sid and not target_sid.startswith("session-"):
+        target_sid = "session-" + target_sid
+    note = _archive_note(target_sid) if target_sid else ""
+    note_lines = [note, ""] if note else []
+
     if not hits:
         out = [f"未命中（{scope} 中，没有同时含 {kws} 的事件）", cover_line]
         if cover_pct < 99.0:
@@ -1380,7 +1535,7 @@ def compaction_grep(record_id: int = 0, query: str = "", limit: int = 5,
         out.append("提示（**最后**才考虑）：确认这句话确实在已压缩段里之后，再换词族"
                    "（口头词「维护标记」≡ 书面「升级窗口/maintenance」）。"
                    "⚠ 覆盖率不满 100% 时，0 命中多半是**没扫到**，不是词不同。")
-        return "\n".join(out)
+        return "\n".join(note_lines + out)
 
     out = [f"命中 {len(hits)} 条（{scope}，关键词 {kws}）"]
     for seq, typ, body in hits:
@@ -1394,7 +1549,7 @@ def compaction_grep(record_id: int = 0, query: str = "", limit: int = 5,
                    f"  —— 本次命中落在段 {rids}")
     else:
         out.append(f"\n取全文: archive_fetch(record_id={int(rows[0]['id'])}, seq=<上面的 seq>)")
-    return "\n".join(out)
+    return "\n".join(note_lines + out)
 
 
 def _resolve_session(raw: str) -> tuple[str, str]:
@@ -1455,8 +1610,11 @@ def archive_list(session: str = "", limit: int = 20) -> str:
         (sid, n_lim)) or []
     if not rows:
         return f"NOT_FOUND: 会话 {sid} 没有任何压缩档案（可能一场都没压过，或收割尚未覆盖）"
-    out = [f"# 会话 {sid} 的压缩段（{len(rows)} 段，按 id 升序）",
-           "# 段 id | turn | 时间 | 遮蔽数 | 真实 seq 跨度 | 摘要首句"]
+    full_sid = sid if sid.startswith("session-") else "session-" + sid
+    note = _archive_note(full_sid)
+    out = ([note, ""] if note else []) + [
+        f"# 会话 {sid} 的压缩段（{len(rows)} 段，按 id 升序）",
+        "# 段 id | turn | 时间 | 遮蔽数 | 真实 seq 跨度 | 摘要首句"]
     for r in rows:
         try:
             arr = [s for s in json.loads(r.get("shadowed_seqs") or "[]")

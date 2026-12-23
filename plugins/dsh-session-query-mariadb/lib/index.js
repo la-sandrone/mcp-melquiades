@@ -397,6 +397,10 @@ export class MariadbSessionQueryEngine extends SessionQueryEngine {
       this.filterSessions(normalized.sessionFilters, signal),
     )
     const recordById = new Map(records.map(record => [record.header.id, record]))
+    // 显式 session_ids 过滤：把点名的会话告诉桥，归档/子智能体口径对它放行（仍贴警告）
+    const explicitSessionIds = normalized.sessionFilters
+      .filter(filter => filter && filter.kind === 'id' && Array.isArray(filter.values))
+      .flatMap(filter => filter.values)
     assertNotAborted(signal)
     const payload = {
       query: normalized.query,
@@ -405,6 +409,7 @@ export class MariadbSessionQueryEngine extends SessionQueryEngine {
       limit: normalized.limit,
       offset: cursor === undefined ? 0 : cursor.offset,
       snippetChars: this.config.snippetChars,
+      ...(explicitSessionIds.length > 0 ? { explicitSessionIds } : {}),
       ...(cursor === undefined ? {} : { expectedGeneration: cursor.generation }),
     }
     const response = await callBridge('/session-query/sessions', payload, signal, this.config)
