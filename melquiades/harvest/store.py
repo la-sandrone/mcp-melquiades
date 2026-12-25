@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from melquiades.dbcore import MariaDB
 from melquiades.harvest.extract import CompactionRecord
-from melquiades.tokenizer import tokenize
+from melquiades.tokenizer import tokenize_cjk_ub_v2
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +195,7 @@ class HarvestStore:
 
         occurred = self._ms_to_dt(rec.occurred_at_ms)
         tokenized_src = (rec.summary or "") + "\n" + (rec.summary_excerpts or "")
-        tokenized = tokenize(tokenized_src)
+        tokenized = tokenize_cjk_ub_v2(tokenized_src)
 
         sql = (
             "INSERT IGNORE INTO dsh_compaction ("

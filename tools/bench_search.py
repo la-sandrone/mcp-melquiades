@@ -215,6 +215,44 @@ def run_precision(cfg: Config, terms: list[str], legacy: bool, limit: int = 20) 
 # 金标 12 条是我自己挑的；这一份是**当年真实发生的回查**，期望集 = 当年那批记录 id。
 # 指标：recall@k（top-k 覆盖期望集多少）、命中率（recall>0 的比例）、首个命中的名次。
 REPLAY_FILE = ROOT / "tools" / "bench" / "replay_golden.json"
+BAD_CASES_FILE = ROOT / "tools" / "bench" / "bad_cases.json"
+
+
+def run_bad_cases(cfg: Config, limit: int = 20, rerank=None) -> int:
+    """坏例回归集：记录目标在 omnia_search 中的名次（0 = 没进 top-limit）。
+
+    与 replay 同一把尺，但期望集是人工确认过的**正确目标**（不是当年返回了什么）。
+    不判 PASS/FAIL——先给数字，调检索时拿它当回归护栏。
+    """
+    db = MariaDB(cfg.mariadb)
+    searcher = OmnibusSearcher(Retriever(cfg, db))
+    cases = json.loads(BAD_CASES_FILE.read_text(encoding="utf-8"))
+    for case in cases:
+        print("\n== %s  query=%r" % (case.get("id", "?"), case.get("query", "")))
+        exp = case.get("expect") or {}
+        targets = {}
+        for item in exp.get("messages") or []:
+            targets[item["guid"]] = ("messages", item)
+        for item in exp.get("draftpad") or []:
+            targets[str(item["id"])] = ("draftpad", item)
+        for item in exp.get("compactions") or []:
+            targets[str(item["id"])] = ("compactions", item)
+        queries = [case.get("query", "")] + list(case.get("aliases") or [])
+        for q in queries:
+            res = searcher.search(q, limit=limit, archived="include", rerank=rerank)
+            hits = res.get("hits", [])[:limit]
+            ranks = {}
+            for i, h in enumerate(hits, 1):
+                rid = str(h.record_id)
+                if rid in targets and rid not in ranks:
+                    ranks[rid] = (i, getattr(h, "source", "") or getattr(h, "kind", ""),
+                                  (h.meta or {}).get("copies"))
+            print("  -- %r" % q)
+            for rid, (src, item) in targets.items():
+                r = ranks.get(rid)
+                print("     %-10s %-53s rank=%s copies=%s" % (
+                    src, rid[:52], r[0] if r else "-", len(r[2] or []) if r else 0))
+    return 0
 
 
 def run_replay(cfg: Config, legacy: bool, limit: int = 20, max_items: int = 60,
@@ -296,6 +334,8 @@ def main() -> int:
                     help="跑精度基准（A1/A2 专用：词里含停词字的那批词）")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--replay", action="store_true", help="跑重放考核（真实回查调用）")
+    ap.add_argument("--bad-cases", action="store_true",
+                    help="跑坏例回归集（tools/bench/bad_cases.json）")
     ap.add_argument("--items", type=int, default=60, help="重放条数上限")
     ap.add_argument("--no-rerank", action="store_true", help="关掉跨编码器精排")
     args = ap.parse_args()
@@ -310,6 +350,8 @@ def main() -> int:
     if args.replay:
         return run_replay(cfg, args.legacy, args.limit, args.items,
                           rerank=False if args.no_rerank else None)
+    if args.bad_cases:
+        return run_bad_cases(cfg, args.limit, rerank=False if args.no_rerank else None)
     if args.precision:
         return run_precision(cfg, PRECISION_TERMS, args.legacy, args.limit)
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))

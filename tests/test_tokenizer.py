@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from melquiades.config import SearchConfig
 from melquiades.tokenizer import (
+    build_cjk_boolean,
+    build_cjk_phrase_v2,
     build_cjk_query_v2,
+    cjk_query_variants,
     clean_term,
     escape_like,
     has_cjk,
@@ -76,6 +79,21 @@ def test_split_keywords_drops_isolated_punctuation():
     ks = split_keywords("a，b")
     assert "，" not in ks
     assert "a" in ks and "b" in ks
+
+
+def test_cjk_query_variants_splits_particle_but_keeps_word():
+    sw = SearchConfig().stopwords
+    assert cjk_query_variants("墨西哥的联邦制", sw) == ["墨西哥的联邦制", "墨西哥 联邦制"]
+    # 「的」在词内：切开后出现单字段 ⇒ 不生成变体
+    assert cjk_query_variants("目的论", sw) == ["目的论"]
+    assert cjk_query_variants("的确如此", sw) == ["的确如此"]
+    assert cjk_query_variants("为了了解", sw) == ["为了了解"]
+
+
+def test_build_cjk_phrase_v2_joins_cjk_spaces_for_continuous_bigrams():
+    sw = SearchConfig().stopwords
+    assert build_cjk_phrase_v2("墨西哥 联邦制", sw) == "墨西 西哥 哥联 联邦 邦制"
+    assert build_cjk_phrase_v2("墨西哥的联邦制", sw) == "墨西 西哥 哥的 的联 联邦 邦制"
 
 
 def test_escape_like_escapes_wildcards():
@@ -149,3 +167,11 @@ def test_stopword_list_has_no_high_frequency_builders():
     single = [w for w in SearchConfig().stopwords if len(w) == 1]
     assert sorted(single) == sorted(list("的了吗呢吧啊呀哦嗯"))
 
+
+def test_boolean_query_tokens_subset_of_v2_index():
+    """P1（2026-12-25）：BOOLEAN 查询侧与 v2 索引侧必须同一套切分（含拉丁紧邻汉字）。"""
+    for text in ("JDBC接口", "X射线等离子体", "Lyfe定义",
+                 "提瓦特 小号 墨西哥", "45亿年的先进系统"):
+        toks = {t.lstrip("+") for t in build_cjk_boolean(text).split()}
+        idx = set(tokenize_cjk_ub_v2(text).split())
+        assert toks <= idx, f"{text!r}: 查询侧多出索引里没有的 token: {toks - idx}"

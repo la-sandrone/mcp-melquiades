@@ -61,6 +61,12 @@ def test_compile_accepts_exactly_min_length():
     assert compile_quote("一二三四") is not None
 
 
+def test_compile_scoped_min_chars_allows_three_char_term():
+    assert compile_quote("联邦制", min_chars=3) is not None
+    with pytest.raises(ValueError):
+        compile_quote("联邦制")
+
+
 # ── 标点无关匹配（本模块存在的全部理由）────────────────────────────
 
 
@@ -200,3 +206,44 @@ def test_group_by_session_caps_per_session():
     assert [sid for sid, _ in groups] == ["session-A", "session-B"]
     assert len(groups[0][1]) == 3      # 被限到 3 条
     assert len(groups[1][1]) == 1
+
+
+# ── 同一事件去重 + 同源工具回显折叠（2026-12-25 P0-2）────────────────
+
+
+def test_scan_log_one_hit_per_event_with_occurrences(tmp_path):
+    """同一事件里命中 9 次也只能出一条（附次数）——占满名额会让别的 seq 永不见天日。"""
+    import json
+
+    text = "这里有一句魔幻现实主义；这里又说一次魔幻现实主义。"
+    line = json.dumps({"type": "assistant/message", "seq": 7,
+                       "data": {"message": {"role": "assistant", "content": [
+                           {"type": "reasoning", "text": text}]}}}, ensure_ascii=False)
+    p = _write(tmp_path, [line])
+    hits, _n, _c = scan_log(str(p), compile_quote("魔幻现实主义"), "魔幻现实主义", limit=5)
+    assert len(hits) == 1
+    assert hits[0].seq == 7
+    assert hits[0].occurrences == 2
+
+
+def test_scan_log_folds_echo_events_of_same_tool_call(tmp_path):
+    """tool/call 参数 + ptc-dispatch 子结果 + tool/result 汇总只算一条（折叠计数）。"""
+    import json
+
+    q = "魔幻现实主义"
+    lines = [
+        json.dumps({"type": "tool/call", "seq": 2,
+                    "data": {"callId": "call-1", "arguments": {"code": q}}},
+                   ensure_ascii=False),
+        json.dumps({"type": "tool/ptc-dispatch", "seq": 3,
+                    "data": {"rootCallId": "call-1", "name": "x",
+                             "result": {"text": q}}}, ensure_ascii=False),
+        json.dumps({"type": "tool/result", "seq": 4,
+                    "data": {"message": {"role": "tool", "toolCallId": "call-1",
+                                         "content": [{"type": "text", "text": q}]}}},
+                   ensure_ascii=False),
+    ]
+    p = _write(tmp_path, lines)
+    hits, _n, _c = scan_log(str(p), compile_quote(q), q, limit=10)
+    assert [h.seq for h in hits] == [2]
+    assert hits[0].folded == 2

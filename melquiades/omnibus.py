@@ -45,7 +45,8 @@ from melquiades.session_policy import (
     resolve_archived_mode,
     subagent_keys,
 )
-from melquiades.tokenizer import (build_cjk_boolean, build_cjk_query_v2,
+from melquiades.tokenizer import (build_cjk_boolean, build_cjk_phrase_v2,
+                                  build_cjk_query_v2, cjk_query_variants,
                                   escape_like, has_cjk)
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,8 @@ SOURCE_SPECS: dict[str, dict[str, Any]] = {
         #   这是「打捞不出来」的最后一环：查询侧改完、索引建好，但路没开等于白建。
         "vec": True,
         # ★ seq 是 in_context 判定的依据（DESIGN #32）：遮蔽集只记 seq。
-        "select": "guid, session_id, seq, ev_type, kind, role, ev_time, body",
+        # ★ body_sha256 用于结果级内容折叠（P0-1）：fork 副本 guid 不同但 sha 相同。
+        "select": "guid, session_id, seq, ev_type, kind, role, ev_time, body, body_sha256",
         "where": "body IS NOT NULL",
     },
     "compactions": {
@@ -112,6 +114,13 @@ DEFAULT_MODES = ("vector", "fulltext", "phrase", "like")
 WEIGHTS = {"vector": 0.45, "fulltext": 0.40, "phrase": 0.90, "like": 0.15}
 MULTI_ROUTE_BONUS = 0.08
 
+# 内容折叠（2026-12-25 P0-1）：同一条正文在 fork 会话里会复制出 N 份（实测关键句
+# 横跨 27 个会话；一次查询的 fulltext top-8 全是同一 body_sha256 的副本）。
+# 每条路多取几倍候选，按 body_sha256 折叠后再截回 limit —— 否则副本先把每路
+# 的名额吃满，真正的目标连候选池都进不来。
+CONTENT_FOLD_FETCH_FACTOR = 4
+CONTENT_FOLD_MAX_FETCH = 200
+
 
 # LIKE 路的固定低分：它没有排序信号（见 _like 的 docstring），只作补充集。
 # 0.05 远低于任一真实路的归一化分（0~1），保证它不会挤掉 BM25/向量命中。
@@ -136,13 +145,35 @@ DEEPEN_FACTOR = 4
 MAX_PER_ROUTE = 200
 
 # 短语路（档 1）的 token 上限：超过它就不挂这条路线。
-# 理由：短语要求**逐 token 相邻**，整句问句基本恒为 0 命中，白付一次索引查询；
-#   而真正的子串需求（生造词 / 标识符 / 路径片段）token 数总是很少。
-PHRASE_MAX_TOKENS = 3
+# 2026-12-25：3 → 5 —— 去单字虚词边界后的 4-token 实体（「墨西哥 联邦制」→
+#   墨西/西哥/联邦/邦制）应能走短语路；整句问句仍被 >5 挡住。
+PHRASE_MAX_TOKENS = 5
+
+# 每类查询结果的最少条数（用户 2026-12-25 定）：AI 常写 limit=2~3 把召回截死，
+# 所以对传入 limit 设**下限 5**（数据不足 5 条时自然返回实际条数）。
+MIN_RESULT_LIMIT = 5
 
 # 限定到一场会话时，每路取数的下限（见 search() 里的注释）。
 # 实测依据：整句查询在目标场内的排名是第 7~8 名 —— limit=5 时永远取不到。
 IN_SESSION_FETCH_FLOOR = 20
+
+# 会话正文的检索面（2026-12-25 P1）：
+#   core = user/message + assistant/message 正文（kind='text'）
+#   aux  = tool/call / tool/result / tool/ptc-dispatch / assistant reasoning 等回显
+#   all  = 两者都要（aux 仍按 AUX_SCORE_FACTOR 降权）
+# 为什么默认 core：实测 1.09M 行里核心正文 ~248k、reasoning ~230k、tool* ~500k；
+#   同一句查询的回显会把核心原话挤出候选池（2026-12-25 坏例：目标 seq 2071 不在 top-20）。
+MESSAGES_SURFACE_MODES = ("core", "aux", "all")
+AUX_SCORE_FACTOR = 0.35
+CORE_MESSAGE_EV_TYPES = ("user/message", "assistant/message")
+QUERY_VARIANT_RRF_K = 60
+
+
+def _is_core_message_meta(meta: dict[str, Any]) -> bool:
+    """messages 命中是否核心消息（user/assistant 的正文，不含 reasoning/tool*）。"""
+    ev_type = str((meta or {}).get("ev_type") or "")
+    kind = str((meta or {}).get("kind") or "")
+    return ev_type in CORE_MESSAGE_EV_TYPES and kind in ("text", "")
 
 
 @dataclass
@@ -216,6 +247,7 @@ def _row_meta(source: str, row: dict[str, Any], meta_index=None) -> dict[str, An
             "kind": row.get("kind") or "",
             "role": row.get("role") or "",
             "ev_time": str(row.get("ev_time") or ""),
+            "body_sha256": row.get("body_sha256") or "",
             "session_title": title,
             "workspace_title": ws_title or (UNKNOWN_WORKSPACE if sid else ""),
             "workspace_path": ws_path,
@@ -227,6 +259,59 @@ def _row_meta(source: str, row: dict[str, Any], meta_index=None) -> dict[str, An
         "occurred_at": str(row.get("occurred_at") or ""),
         "shadowed_count": row.get("shadowed_count"),
     }
+
+
+def _content_key(h: "OmnibusHit") -> str:
+    """结果级内容折叠键：messages 源用 body_sha256；其它源不折。"""
+    if h.source != "messages":
+        return ""
+    return str((h.meta or {}).get("body_sha256") or "")
+
+
+def _copy_brief(h: "OmnibusHit") -> dict[str, Any]:
+    """一个被折叠副本的定位摘要（只留够调用方判断「另见哪场」的字段）。"""
+    meta = h.meta or {}
+    return {
+        "session_id": meta.get("session_id") or "",
+        "seq": meta.get("seq"),
+        "guid": h.record_id,
+        "archived": bool(meta.get("archived")),
+    }
+
+
+def _fold_content_copies(hits: list["OmnibusHit"]) -> tuple[list["OmnibusHit"], int]:
+    """按 body_sha256 折叠 messages 命中 —— 同内容只留一条代表，其余记入 copies。
+
+    返回 (kept, folded_count)。输入应先按分数降序（首见即代表）。
+    fork 副本 guid 不同、分数可能相同，折叠后只占一个展示位/候选位。
+    """
+    kept: list[OmnibusHit] = []
+    by_key: dict[str, OmnibusHit] = {}
+    folded = 0
+    for h in hits:
+        key = _content_key(h)
+        if not key:
+            kept.append(h)
+            continue
+        cur = by_key.get(key)
+        if cur is None:
+            by_key[key] = h
+            h.meta.setdefault("copies", [])
+            kept.append(h)
+            continue
+        folded += 1
+        copies = cur.meta.setdefault("copies", [])
+        copies.append(_copy_brief(h))
+        if h.meta.get("copies"):
+            copies.extend(h.meta["copies"])
+        for mode in h.matched_by:
+            if mode not in cur.matched_by:
+                cur.matched_by.append(mode)
+        if h.score > cur.score:
+            cur.score = h.score
+        if not cur.snippet and h.snippet:
+            cur.snippet = h.snippet
+    return kept, folded
 
 
 def session_staleness_note(db, session_id: str, *,
@@ -312,6 +397,7 @@ class OmnibusSearcher:
             )
         except Exception:  # noqa: BLE001
             self._meta = None
+        self._fork_cache: Optional[dict[str, dict[str, Any]]] = None
 
     # ── 单源单路 ───────────────────────────────────────────────
 
@@ -353,12 +439,156 @@ class OmnibusSearcher:
                 continue
         return out
 
+    def _projcache_inherited_count(self, session_id: str) -> int:
+        """读 projcache 的 inheritedEventCount（fork 子会话继承的事件数）；读不到给 0。"""
+        cfg = getattr(self._r, "_cfg", None)
+        home = getattr(cfg, "dsh_home", None) if cfg is not None else None
+        if not home:
+            return 0
+        sid = session_id if session_id.startswith("session-") else "session-" + session_id
+        try:
+            path = os.path.join(str(home), "storages", "session_projcache",
+                                "sessions", sid + ".json")
+            with open(path, "r", encoding="utf-8") as fh:
+                obj = json.load(fh)
+            ident = ((obj.get("record") or {}).get("identity") or {})
+            return int(ident.get("inheritedEventCount") or 0)
+        except Exception:  # noqa: BLE001 —— 元信息缺失不能拖垮检索
+            return 0
+
+    def _fork_map(self) -> dict[str, dict[str, Any]]:
+        """读 fork 家族 canonical 表（dsh_fork_family）；缺表/失败返回空（不拖垮检索）。"""
+        if self._fork_cache is not None:
+            return self._fork_cache
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            db = getattr(self._r, "_db", None)
+            if db is not None and db.table_exists("dsh_fork_family"):
+                rows = db.query(
+                    "SELECT session_id, family_id, parent_session_id, inherited_event_count, "
+                    "depth, is_canonical, family_size FROM dsh_fork_family",
+                    readonly=True) or []
+                for r in rows:
+                    sid = self._norm_session_id(str(r.get("session_id") or ""))
+                    if not sid:
+                        continue
+                    out[sid] = {
+                        "family_id": self._norm_session_id(str(r.get("family_id") or "")),
+                        "parent_session_id": (
+                            self._norm_session_id(str(r.get("parent_session_id") or ""))
+                            if r.get("parent_session_id") else ""),
+                        "inherited_event_count": int(r.get("inherited_event_count") or 0),
+                        "depth": int(r.get("depth") or 0),
+                        "is_canonical": bool(r.get("is_canonical")),
+                        "family_size": int(r.get("family_size") or 1),
+                    }
+        except Exception as exc:  # noqa: BLE001 —— 元信息缺失不能拖垮检索
+            logger.warning("fork_family: 读 dsh_fork_family 失败: %s", exc)
+        self._fork_cache = out
+        return out
+
+    def _fork_ancestors(self, session_id: str) -> list[str]:
+        """沿 dsh_fork_family 的 parent_session_id 链往上走（已归一、防环）。"""
+        fmap = self._fork_map()
+        cur = self._norm_session_id(session_id)
+        out: list[str] = []
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            info = fmap.get(cur) or {}
+            nxt = self._norm_session_id(str(info.get("parent_session_id") or ""))
+            if not nxt:
+                break
+            out.append(nxt)
+            cur = nxt
+        return out
+
+    def _lineage_shadow_seqs(self, session_id: str) -> set[int]:
+        """本会话 + fork 祖先的遮蔽 seq 并集（近似：只认继承前缀内的 seq）。
+
+        为什么需要：fork 子会话只带自己的 dsh_compaction 行；父会话在 fork 前
+        压缩掉的事件 seq 不在子会话遮蔽集里。若只看本会话，"不在遮蔽集⇒在窗口内"
+        会把继承来的旧消息误判成窗口内并**反向 demote**（2026-12-25 实测 2071）。
+        血缘不存 parent_session（那是 subagent 字段）——用 inheritedEventCount 做边界，
+        再用继承前缀末尾的锚点事件找到共享前缀的会话，合并它们在前缀内的遮蔽 seq。
+        """
+        shadow = self._shadowed_seqs(session_id)
+        target = self._norm_session_id(session_id)
+        inherited = self._projcache_inherited_count(target)
+        if inherited <= 0:
+            return shadow
+        # fork 家族表（若已重建）补充祖先遮蔽 seq；只取 < 继承前缀边界，防跨分支串号。
+        try:
+            for anc in self._fork_ancestors(target):
+                bare = anc[len("session-"):] if anc.startswith("session-") else anc
+                rows = self._r._db.query(
+                    "SELECT shadowed_seqs FROM dsh_compaction WHERE dsh_session=?",
+                    (bare,), readonly=True) or []
+                for r in rows:
+                    for s in json.loads(r.get("shadowed_seqs") or "[]"):
+                        si = int(s)
+                        if si < inherited:
+                            shadow.add(si)
+        except Exception as exc:  # noqa: BLE001 —— 血缘补充失败仍走启发式
+            logger.warning("in_context: 读 fork 家族遮蔽集失败（%s）", exc)
+        try:
+            anchors = self._r._db.query(
+                "SELECT seq, body_sha256 FROM dsh_message "
+                "WHERE session_id=? AND seq < ? AND body_sha256 IS NOT NULL "
+                "ORDER BY seq DESC LIMIT 6",
+                (target, inherited), readonly=True) or []
+            hashes = [a.get("body_sha256") for a in anchors if a.get("body_sha256")]
+            pairs = {(int(a.get("seq")), a.get("body_sha256"))
+                     for a in anchors if a.get("seq") is not None and a.get("body_sha256")}
+            if not hashes:
+                return shadow
+            ph = ", ".join(["?"] * len(hashes))
+            cand = self._r._db.query(
+                "SELECT session_id, seq, body_sha256 FROM dsh_message "
+                "WHERE body_sha256 IN (" + ph + ") AND session_id<>?",
+                tuple(hashes) + (target,), readonly=True) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("in_context: 找 fork 血缘失败（%s）⇒ 只用本会话", exc)
+            return shadow
+        matched: dict[str, int] = {}
+        for r in cand:
+            try:
+                if (int(r.get("seq")), r.get("body_sha256")) in pairs:
+                    sid = str(r.get("session_id") or "")
+                    if sid:
+                        matched[sid] = matched.get(sid, 0) + 1
+            except Exception:  # noqa: BLE001
+                continue
+        related = [sid for sid, n in matched.items() if n >= 2]
+        if not related:
+            return shadow
+        try:
+            bare = [x[len("session-"):] if x.startswith("session-") else x for x in related]
+            ph = ", ".join(["?"] * len(bare))
+            rows = self._r._db.query(
+                "SELECT shadowed_seqs FROM dsh_compaction "
+                "WHERE dsh_session IN (" + ph + ")",
+                tuple(bare), readonly=True) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("in_context: 取父会话遮蔽集失败（%s）", exc)
+            return shadow
+        for r in rows:
+            try:
+                for s in json.loads(r.get("shadowed_seqs") or "[]"):
+                    si = int(s)
+                    if si < inherited:   # fork 后各分支的段号不能跨分支套用
+                        shadow.add(si)
+            except Exception:  # noqa: BLE001
+                continue
+        return shadow
+
     def _mark_in_context(self, merged: dict, session_id: str) -> tuple[int, int]:
         """给命中打 in_context；返回 (窗口内条数, 遮蔽集大小)。"""
-        target = (session_id or "").strip()
-        if not target.startswith("session-"):
-            target = "session-" + target
-        shadow = self._shadowed_seqs(session_id)
+        target = self._norm_session_id(session_id)
+        shadow = self._lineage_shadow_seqs(target)
+        # 当前窗口起点 = 最后被压缩掉的 seq + 1（不是「不在集合里」——
+        # 遮蔽集是非连续的；fork 子会话还继承父会话的遮蔽）。
+        floor = max(shadow) if shadow else -1
         n_ic = 0
         for h in merged.values():
             if h.source != "messages":
@@ -370,7 +600,7 @@ class OmnibusSearcher:
             if seq is None:
                 continue
             try:
-                h.in_context = int(seq) not in shadow
+                h.in_context = int(seq) > floor
             except (TypeError, ValueError):
                 continue
             if h.in_context:
@@ -430,32 +660,81 @@ class OmnibusSearcher:
             return "dsh_session = ?", (bare,)
         return "", ()
 
-    def _source_extra(self, source: str, in_session: str = "") -> tuple[str, tuple]:
-        """返回该源的附加 WHERE 片段与参数（事件白名单 + 会话限定）。
+    def _event_filter_sql(self, source: str, surface: str = "core",
+                          alias: str = "") -> tuple[str, tuple]:
+        """messages 的事件白名单 + 检索面（core/aux/all）；其它源返回空。
 
         ★ 白名单而非黑名单：DSH 升级可能新增控制面事件，黑名单会让新类型**默认自己漏进来**
           （症状沉默、延迟发作）。升级适配：与 known-event-types.ts 做差集。
+        ★ 检索面过滤必须进 SQL（不能只在 _hydrate 事后做）：侧表 LIMIT 在回主表前，
+          过滤太晚等于让回显把候选名额吃光。
         """
-        sess_sql, sess_params = self._session_extra(source, in_session)
         if source != "messages":
-            return (sess_sql or "1=1"), sess_params
+            return "", ()
         sc = self._cfg_search()
+        if sc is None:
+            return "", ()
+        prefix = (alias + ".") if alias else ""
+        parts: list[str] = []
+        params: list[Any] = []
         evs = list(getattr(sc, "messages_ev_types", ()) or ())
         inbox = str(getattr(sc, "inbox", "off") or "off")
         if inbox == "only":
             evs = ["agent/inbox/spliced"]
         elif inbox == "both":
             evs = evs + ["agent/inbox/spliced"]
-        if not evs:
-            return (sess_sql or "1=1"), sess_params
-        placeholders = ", ".join(["?"] * len(evs))
-        ev_sql = "ev_type IN (" + placeholders + ")"
-        ev_params = tuple(evs)
-        if sess_sql:
-            return "(" + ev_sql + ") AND (" + sess_sql + ")", ev_params + sess_params
-        return ev_sql, ev_params
+        if evs:
+            placeholders = ", ".join(["?"] * len(evs))
+            parts.append(prefix + "ev_type IN (" + placeholders + ")")
+            params.extend(evs)
+        surf = (surface or "core").strip().lower()
+        if surf not in MESSAGES_SURFACE_MODES:
+            surf = "core"
+        if surf != "all":
+            core = (f"({prefix}ev_type IN ('user/message','assistant/message') "
+                    f"AND {prefix}kind = 'text')")
+            if inbox in ("only", "both"):
+                core = f"({core} OR {prefix}ev_type = 'agent/inbox/spliced')"
+            parts.append(core if surf == "core" else f"(NOT {core})")
+        if not parts:
+            return "", ()
+        return "(" + ") AND (".join(parts) + ")", tuple(params)
 
-    def _hydrate(self, source: str, pairs: list, query: str) -> list[OmnibusHit]:
+    def _source_extra(self, source: str, in_session: str = "",
+                      surface: str = "core") -> tuple[str, tuple]:
+        """返回该源的附加 WHERE 片段与参数（事件白名单 + 检索面 + 会话限定）。"""
+        sess_sql, sess_params = self._session_extra(source, in_session)
+        if source != "messages":
+            return (sess_sql or "1=1"), sess_params
+        ev_sql, ev_params = self._event_filter_sql(source, surface)
+        parts: list[str] = []
+        params: list[Any] = []
+        if ev_sql:
+            parts.append("(" + ev_sql + ")")
+            params.extend(ev_params)
+        if sess_sql:
+            parts.append("(" + sess_sql + ")")
+            params.extend(sess_params)
+        if not parts:
+            return "1=1", ()
+        return " AND ".join(parts), tuple(params)
+
+    def _fetch_limit(self, source: str, limit: int) -> int:
+        """取数上限：messages 源多取几倍，折叠同内容副本后仍够 limit 条不同内容。"""
+        n = max(1, int(limit))
+        if source != "messages":
+            return n
+        return min(n * CONTENT_FOLD_FETCH_FACTOR, CONTENT_FOLD_MAX_FETCH)
+
+    def _finish_route(self, source: str, hits: list[OmnibusHit], limit: int) -> list[OmnibusHit]:
+        """每条路收尾：messages 按 body_sha256 折叠后再截回 limit。"""
+        if source != "messages":
+            return hits[:limit]
+        kept, _folded = _fold_content_copies(hits)
+        return kept[:limit]
+
+    def _hydrate(self, source: str, pairs: list, query: str,
+                 surface: str = "core") -> list[OmnibusHit]:
         """侧表模式：拿到 (id, score) 后回主表补 meta / snippet。
 
         ★ 白名单过滤必须在这里再做一次：侧表只存 guid + 那一列，没有 ev_type，
@@ -467,7 +746,7 @@ class OmnibusSearcher:
             return []
         ids = [str(p_[0]) for p_ in pairs]
         ph = ", ".join(["?"] * len(ids))
-        extra_sql, extra_params = self._source_extra(source)
+        extra_sql, extra_params = self._source_extra(source, "", surface)
         sql = ("SELECT " + spec["select"] + " FROM " + spec["table"] +
                " WHERE " + spec["id_col"] + " IN (" + ph + ") AND (" + extra_sql + ")")
         rows = self._r._db.query(sql, tuple(ids) + extra_params, readonly=True)
@@ -490,7 +769,8 @@ class OmnibusSearcher:
 
 
     def _vec(self, source: str, emb: list[float], limit: int,
-             in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
+             in_session: str = "", policy_ctx: Any = None,
+             surface: str = "core") -> list[OmnibusHit]:
         # **⚠️ 这是近似检索（ANN），结果不保证精确**
         #
         # MariaDB 的 `VECTOR KEY` 是 HNSW —— 近似最近邻，recall 可以低于 100%，
@@ -516,6 +796,7 @@ class OmnibusSearcher:
         spec = self._specs[source]
         if not spec["vec"]:
             return []
+        fetch_n = self._fetch_limit(source, limit)
 
         # ★ 侧表模式（DESIGN.md「下一版架构」）：向量列搬到窄表，
         #   主表不再背 VECTOR 索引 —— 这样主表上的 DDL 恢复 INPLACE/INSTANT。
@@ -525,11 +806,12 @@ class OmnibusSearcher:
         if vec_table:
             qv = json.dumps(emb)
             pol_sql, pol_params = _policy_for(source, policy_ctx, "m")
+            ev_sql, ev_params = self._event_filter_sql(source, surface, "m")
             # ★ 侧表里没有 session_id ⇒ 有会话限定时必须 JOIN 主表。
             #   2026-11-28 实测：漏了这一支，`in_session` 在向量路上**完全不生效**
             #   （top-5 全是别的会话），而其余路都对 —— 结果看起来「有点相关」，
             #   比整路空手更难发现。
-            if sess_sql or pol_sql:
+            if sess_sql or pol_sql or ev_sql:
                 cond_parts: list[str] = []
                 cond_params: list[Any] = []
                 if sess_sql:
@@ -538,24 +820,28 @@ class OmnibusSearcher:
                 if pol_sql:
                     cond_parts.append("(" + pol_sql + ")")
                     cond_params.extend(pol_params)
+                if ev_sql:
+                    cond_parts.append("(" + ev_sql + ")")
+                    cond_params.extend(ev_params)
                 sql = ("SELECT v.guid, VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) AS _dist "
                        "FROM " + vec_table + " v "
                        "JOIN " + spec["table"] + " m ON m.guid = v.guid "
                        "WHERE " + " AND ".join(cond_parts) + " "
                        "ORDER BY VEC_DISTANCE_COSINE(v.v, VEC_FromText(?)) ASC LIMIT ?")
-                rows = self._r._db.query(sql, (qv,) + tuple(cond_params) + (qv, limit),
+                rows = self._r._db.query(sql, (qv,) + tuple(cond_params) + (qv, fetch_n),
                                           readonly=True)
             else:
                 sql = ("SELECT guid, VEC_DISTANCE_COSINE(v, VEC_FromText(?)) AS _dist "
                        "FROM " + vec_table + " "
                        "ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText(?)) ASC LIMIT ?")
-                rows = self._r._db.query(sql, (qv, qv, limit), readonly=True)
+                rows = self._r._db.query(sql, (qv, qv, fetch_n), readonly=True)
             pairs = [(str(r["guid"]), 1.0 / (1.0 + float(r.get("_dist") or 0.0)), "vector")
                      for r in rows]
-            return self._hydrate(source, pairs, "")
+            return self._finish_route(source, self._hydrate(source, pairs, "", surface), limit)
         # ★ in_session 必须进 SQL（不能事后过滤）：向量路本来就只给 top-k，
         #   事后过一遍等于「k 条里碰巧有这一场的才算」，而 k 通常取 5。
         pol_sql, pol_params = _policy_for(source, policy_ctx, spec["table"])
+        ev_main_sql, ev_main_params = self._event_filter_sql(source, surface)
         cond_sql = ""
         cond_params: list[Any] = []
         if sess_sql:
@@ -564,6 +850,9 @@ class OmnibusSearcher:
         if pol_sql:
             cond_sql += " AND (" + pol_sql + ")"
             cond_params.extend(pol_params)
+        if ev_main_sql:
+            cond_sql += " AND (" + ev_main_sql + ")"
+            cond_params.extend(ev_main_params)
         sql = (
             f"SELECT {spec['select']}, VEC_DISTANCE_COSINE(embedding, q.qv) AS _dist "
             f"FROM {spec['table']}, (SELECT VEC_FromText(?) AS qv) q "
@@ -572,7 +861,7 @@ class OmnibusSearcher:
         )
         # ★ 不吞异常：让 search() 记进 degraded_routes（DESIGN.md #16）。
         #   吞掉的表现是「0 命中 + ok:true」—— 比崩溃恶劣得多。
-        rows = self._r._db.query(sql, (json.dumps(emb),) + tuple(cond_params) + (limit,),
+        rows = self._r._db.query(sql, (json.dumps(emb),) + tuple(cond_params) + (fetch_n,),
                                  readonly=True)
         out = []
         for row in rows:
@@ -586,11 +875,71 @@ class OmnibusSearcher:
             )
             h.snippet = _clip(str(row.get(spec["text_col"]) or ""), "")
             out.append(h)
-        return out
+        return self._finish_route(source, out, limit)
 
     def _fulltext(self, source: str, query: str, limit: int,
                   diag: Optional[dict] = None,
-                  in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
+                  in_session: str = "", policy_ctx: Any = None,
+                  surface: str = "core") -> list[OmnibusHit]:
+        """全文路入口：有单字虚词时跑「原查询 + 去虚词边界变体」并 RRF 融合。
+
+        为什么不改 build_cjk_query_v2 本身：单字虚词可能是真词的一部分
+        （目的论/的确），直接删会伤召回；双查询融合把选择权交给两路排名。
+        """
+        variants = cjk_query_variants(query, self._stopwords())
+        if len(variants) <= 1:
+            return self._fulltext_one(source, query, limit, diag,
+                                      in_session, policy_ctx, surface)
+        if diag is not None:
+            diag["query_variants"] = variants
+        lists: list[list[OmnibusHit]] = []
+        sub_diags: list[dict] = []
+        for qv in variants:
+            sd: Optional[dict] = {} if diag is not None else None
+            hits = self._fulltext_one(source, qv, limit, sd,
+                                      in_session, policy_ctx, surface)
+            if sd:
+                sub_diags.append({"query": qv, "diag": sd})
+            if hits:
+                lists.append(hits)
+        if diag is not None:
+            if sub_diags:
+                diag.update(sub_diags[0]["diag"])
+                diag["variant_diags"] = sub_diags
+        if not lists:
+            return []
+        if len(lists) == 1:
+            return lists[0]
+        return self._rrf_fuse(lists, limit)
+
+    def _rrf_fuse(self, lists: list[list[OmnibusHit]],
+                  limit: int) -> list[OmnibusHit]:
+        """把同一路的多查询变体结果按 RRF 合并（每条先归一，再按名次累加）。"""
+        merged: dict[str, OmnibusHit] = {}
+        for hits in lists:
+            for rank, h in enumerate(hits, 1):
+                cur = merged.get(h.record_id)
+                if cur is None:
+                    cur = h
+                    cur.score = 0.0
+                    merged[h.record_id] = cur
+                else:
+                    for m in h.matched_by:
+                        if m not in cur.matched_by:
+                            cur.matched_by.append(m)
+                    if not cur.snippet and h.snippet:
+                        cur.snippet = h.snippet
+                cur.score += 1.0 / (QUERY_VARIANT_RRF_K + rank)
+        out = sorted(merged.values(), key=lambda x: -x.score)
+        top = out[0].score or 1.0
+        for h in out:
+            h.score = h.score / top
+        return out[:limit]
+
+    def _fulltext_one(self, source: str, query: str, limit: int,
+                      diag: Optional[dict] = None,
+                      in_session: str = "", policy_ctx: Any = None,
+                      surface: str = "core") -> list[OmnibusHit]:
         """全文路。
 
         ★ 2026-11-07：**messages 源改走 NATURAL LANGUAGE MODE**（DESIGN.md #11 修订）。
@@ -602,14 +951,19 @@ class OmnibusSearcher:
           ⚠️ draftpad / compactions 的 tokenized 是**另一套口径**，保持 BOOLEAN 不动。
         """
         spec = self._specs[source]
-        extra_sql, extra_params = self._source_extra(source)
+        fetch_n = self._fetch_limit(source, limit)
+        extra_sql, extra_params = self._source_extra(source, "", surface)
         sess_sql, sess_params = self._session_extra(source, in_session)
         raw_expr = ""
+        nl_expr = ""
+        nl_mode = "NATURAL LANGUAGE MODE"
+        rare_token = ""
         if source == "messages":
             expr = build_cjk_query_v2(query, self._stopwords())
             # ★ 未剪表达式（A4）：不套停词 —— 剪枝只许削弱精度，绝不许影响「能不能捞到」
             raw_expr = build_cjk_query_v2(query, ())
             mode = "NATURAL LANGUAGE MODE"
+            nl_expr = expr
             if diag is not None:
                 kept = expr.split()
                 pruned = [t for t in raw_expr.split() if t not in set(kept)]
@@ -620,6 +974,17 @@ class OmnibusSearcher:
                     logger.warning(
                         "stopword pruning removed %d of %d query terms: kept=%r pruned=%r",
                         len(pruned), len(pruned) + len(kept), kept, pruned[:8])
+            if surface == "core" and expr:
+                rare_token = self._pick_rare_token(expr.split(), diag=diag)
+                if rare_token:
+                    others = [t for t in expr.split() if t != rare_token]
+                    rare_expr = "+" + rare_token + (
+                        (" " + " ".join(others)) if others else "")
+                    expr = rare_expr
+                    mode = "BOOLEAN MODE"
+                    if diag is not None:
+                        diag["rare_term"] = rare_token
+                        diag["rare_expr"] = rare_expr
         else:
             expr = build_cjk_boolean(query) if has_cjk(query) else " ".join(
                 f"+{w}" for w in query.split() if w
@@ -633,6 +998,7 @@ class OmnibusSearcher:
         fts_table = spec.get("fts_table")
         pol_side, pol_side_params = _policy_for(source, policy_ctx, "m")
         pol_main, pol_main_params = _policy_for(source, policy_ctx, spec["table"])
+        ev_side_sql, ev_side_params = self._event_filter_sql(source, surface, "m")
 
         def _rows(ex: str) -> list[dict[str, Any]]:
             if fts_table:
@@ -640,7 +1006,7 @@ class OmnibusSearcher:
                 # ★ 有会话限定时必须 JOIN 主表：侧表里没有 session_id，
                 #   而「先取 top-k 再过滤」等于把限定变成掷骰子（实测目标在
                 #   目标场内排第 7~8 名，k=5 时永远取不到）。
-                if sess_sql or pol_side:
+                if sess_sql or pol_side or ev_side_sql:
                     cond_parts: list[str] = []
                     cond_params: list[Any] = []
                     if sess_sql:
@@ -649,6 +1015,9 @@ class OmnibusSearcher:
                     if pol_side:
                         cond_parts.append("(" + pol_side + ")")
                         cond_params.extend(pol_side_params)
+                    if ev_side_sql:
+                        cond_parts.append("(" + ev_side_sql + ")")
+                        cond_params.extend(ev_side_params)
                     sql = ("SELECT f.guid, MATCH(f." + col + ") AGAINST(? IN " + mode + ")"
                            " AS _s FROM " + fts_table + " f "
                            "JOIN " + spec["table"] + " m ON m.guid = f.guid "
@@ -656,12 +1025,12 @@ class OmnibusSearcher:
                            "AND " + " AND ".join(cond_parts) + " "
                            "ORDER BY _s DESC LIMIT ?")
                     return self._r._db.query(
-                        sql, (ex, ex) + tuple(cond_params) + (limit,), readonly=True)
+                        sql, (ex, ex) + tuple(cond_params) + (fetch_n,), readonly=True)
                 sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN " + mode + ") AS _s "
                        "FROM " + fts_table + " "
                        "WHERE MATCH(" + col + ") AGAINST(? IN " + mode + ") "
                        "ORDER BY _s DESC LIMIT ?")
-                return self._r._db.query(sql, (ex, ex, limit), readonly=True)
+                return self._r._db.query(sql, (ex, ex, fetch_n), readonly=True)
             where_parts = [
                 f"MATCH({spec['tok_col']}) AGAINST(? IN {mode})",
                 f"({spec['where']})",
@@ -680,9 +1049,18 @@ class OmnibusSearcher:
                 f"WHERE " + " AND ".join(where_parts) + " ORDER BY _s DESC LIMIT ?"
             )
             # ★ 不吞异常：让 search() 记进 degraded_routes（DESIGN.md #16）
-            return self._r._db.query(sql, tuple(where_params) + (limit,), readonly=True)
+            return self._r._db.query(sql, tuple(where_params) + (fetch_n,), readonly=True)
 
         rows = _rows(expr)
+        # 稀有词必选 + 放行护栏：候选过少就退回 NL（宁弱一点，不许归零）
+        if rare_token and len(rows) < MIN_RESULT_LIMIT:
+            if diag is not None:
+                diag["rare_fallback"] = (
+                    f"rare term {rare_token!r} returned {len(rows)} < {MIN_RESULT_LIMIT}; "
+                    "reverted to NL")
+            mode = nl_mode
+            expr = nl_expr
+            rows = _rows(expr)
         # ★ A4：剪枝后 0 命中 ⇒ 用未剪表达式再打一次（NL 是秒级，LIKE 是秒~十几秒）
         if not rows and raw_expr and raw_expr != expr:
             rows = _rows(raw_expr)
@@ -696,7 +1074,7 @@ class OmnibusSearcher:
         if fts_table:
             pairs = [(str(r["guid"]), float(r.get("_s") or 0.0) / top, "fulltext")
                      for r in rows]
-            return self._hydrate(source, pairs, query)
+            return self._finish_route(source, self._hydrate(source, pairs, query, surface), limit)
         out = []
         for row in rows:
             h = OmnibusHit(
@@ -708,10 +1086,48 @@ class OmnibusSearcher:
             )
             h.snippet = _clip(str(row.get(spec["text_col"]) or ""), query)
             out.append(h)
-        return out
+        return self._finish_route(source, out, limit)
+
+    def _pick_rare_token(self, tokens: list[str],
+                         diag: Optional[dict] = None) -> str:
+        """查 token_df 并挑最稀有的一个 token（无表/失败时静默让位 NL，记 warning）。"""
+        try:
+            db = getattr(self._r, "_db", None)
+            if db is None or not hasattr(db, "execute"):
+                return ""
+            from melquiades.token_df import (DF_COUNT_CAP, RARE_TERM_DF_MAX,
+                                             SCOPE_MESSAGES_CORE,
+                                             ensure_token_df, select_rare_token)
+            df_map = ensure_token_df(db, tokens, scope=SCOPE_MESSAGES_CORE,
+                                     cap=DF_COUNT_CAP)
+            rare = select_rare_token(tokens, df_map, max_df=RARE_TERM_DF_MAX,
+                                     stopwords=self._stopwords())
+            if diag is not None and rare:
+                diag["rare_df"] = df_map.get(rare)
+            return rare
+        except Exception as exc:  # noqa: BLE001 —— token_df 失败只退回普通 NL
+            logger.warning("token_df lookup failed; skip rare-term filter: %s", exc)
+            return ""
 
     def _phrase(self, source: str, query: str, limit: int,
-                in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
+                in_session: str = "", policy_ctx: Any = None,
+                surface: str = "core") -> list[OmnibusHit]:
+        """短语路入口：原查询 + 去单字虚词边界变体一起跑并 RRF（2026-12-25）。"""
+        variants = cjk_query_variants(query, self._stopwords())
+        if len(variants) <= 1:
+            return self._phrase_one(source, query, limit, in_session, policy_ctx, surface)
+        lists = [hits for qv in variants
+                 if (hits := self._phrase_one(source, qv, limit,
+                                              in_session, policy_ctx, surface))]
+        if not lists:
+            return []
+        if len(lists) == 1:
+            return lists[0]
+        return self._rrf_fuse(lists, limit)
+
+    def _phrase_one(self, source: str, query: str, limit: int,
+                in_session: str = "", policy_ctx: Any = None,
+                surface: str = "core") -> list[OmnibusHit]:
         """精确子串路 —— 把 n-gram 倒排当 q-gram 过滤器用（DESIGN #31 档 1）。
 
         原理：索引侧是 unigram + bigram，**相邻的 bigram 序列就等于原字符串**。
@@ -730,17 +1146,19 @@ class OmnibusSearcher:
           基本恒为 0 命中，白付一次索引查询。
         """
         spec = self._specs[source]
-        expr = build_cjk_query_v2(query, self._stopwords())
-        toks = [t for t in expr.split() if t and '"' not in t]
+        fetch_n = self._fetch_limit(source, limit)
+        phrase_expr = build_cjk_phrase_v2(query, self._stopwords())
+        toks = phrase_expr.split() if phrase_expr else []
         if not toks or len(toks) > PHRASE_MAX_TOKENS:
             return []
         phrase = '"' + " ".join(toks) + '"'
         fts_table = spec.get("fts_table")
         sess_sql, sess_params = self._session_extra(source, in_session)
         pol_sql, pol_params = _policy_for(source, policy_ctx, "m")
+        ev_sql, ev_params = self._event_filter_sql(source, surface, "m")
         if fts_table:
             col = spec["tok_col"]
-            if sess_sql or pol_sql:
+            if sess_sql or pol_sql or ev_sql:
                 # 同 _fulltext：侧表没有 session_id，限定必须进 JOIN
                 cond_parts: list[str] = []
                 cond_params: list[Any] = []
@@ -750,6 +1168,9 @@ class OmnibusSearcher:
                 if pol_sql:
                     cond_parts.append("(" + pol_sql + ")")
                     cond_params.extend(pol_params)
+                if ev_sql:
+                    cond_parts.append("(" + ev_sql + ")")
+                    cond_params.extend(ev_params)
                 sql = ("SELECT f.guid, MATCH(f." + col + ")"
                        " AGAINST(? IN BOOLEAN MODE) AS _s "
                        "FROM " + fts_table + " f "
@@ -757,20 +1178,20 @@ class OmnibusSearcher:
                        "WHERE MATCH(f." + col + ") AGAINST(? IN BOOLEAN MODE) "
                        "AND " + " AND ".join(cond_parts) + " "
                        "ORDER BY _s DESC LIMIT ?")
-                rows = self._r._db.query(sql, (phrase, phrase) + tuple(cond_params) + (limit,),
+                rows = self._r._db.query(sql, (phrase, phrase) + tuple(cond_params) + (fetch_n,),
                                           readonly=True)
             else:
                 sql = ("SELECT guid, MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) AS _s "
                        "FROM " + fts_table + " "
                        "WHERE MATCH(" + col + ") AGAINST(? IN BOOLEAN MODE) "
                        "ORDER BY _s DESC LIMIT ?")
-                rows = self._r._db.query(sql, (phrase, phrase, limit), readonly=True)
+                rows = self._r._db.query(sql, (phrase, phrase, fetch_n), readonly=True)
             if not rows:
                 return []
             top = max(float(r.get("_s") or 0.0) for r in rows) or 1.0
             pairs = [(str(r["guid"]), float(r.get("_s") or 0.0) / top, "phrase")
                      for r in rows]
-            return self._hydrate(source, pairs, query)
+            return self._finish_route(source, self._hydrate(source, pairs, query, surface), limit)
         return []   # 其它源的 tokenized 是另一套口径，短语语义不成立
 
     # ── 重排（档 3）──────────────────────────────────────────────
@@ -806,7 +1227,8 @@ class OmnibusSearcher:
         return out
 
     def _like(self, source: str, query: str, limit: int,
-              in_session: str = "", policy_ctx: Any = None) -> list[OmnibusHit]:
+              in_session: str = "", policy_ctx: Any = None,
+              surface: str = "core") -> list[OmnibusHit]:
         """字面兜底路 —— **保留，但退出排序**（DESIGN.md #14）。
 
         保留的真实理由（实测得出，别再写错）：
@@ -827,7 +1249,8 @@ class OmnibusSearcher:
         spec = self._specs[source]
         if not query.strip():
             return []
-        extra_sql, extra_params = self._source_extra(source, in_session)
+        fetch_n = self._fetch_limit(source, limit)
+        extra_sql, extra_params = self._source_extra(source, in_session, surface)
         pol_sql, pol_params = _policy_for(source, policy_ctx, spec["table"])
         cond_sql = ""
         cond_params: list[Any] = []
@@ -840,7 +1263,7 @@ class OmnibusSearcher:
             f"AND ({extra_sql}){cond_sql} ORDER BY {spec['id_col']} DESC LIMIT ?"
         )
         rows = self._r._db.query(
-            sql, (f"%{escape_like(query)}%",) + tuple(extra_params) + tuple(cond_params) + (limit,),
+            sql, (f"%{escape_like(query)}%",) + tuple(extra_params) + tuple(cond_params) + (fetch_n,),
             readonly=True
         )
         out = []
@@ -854,7 +1277,7 @@ class OmnibusSearcher:
             )
             h.snippet = _clip(str(row.get(spec["text_col"]) or ""), query)
             out.append(h)
-        return out
+        return self._finish_route(source, out, limit)
 
     # ── 主入口 ─────────────────────────────────────────────────
 
@@ -890,10 +1313,27 @@ class OmnibusSearcher:
         返回 {"hits": [...], "stats": {...}, "notes": [...]}
         """
         query = (query or "").strip()
-        srcs = [s for s in (sources or DEFAULT_SOURCES) if s in self._specs]
+        limit = max(MIN_RESULT_LIMIT, int(limit or MIN_RESULT_LIMIT))
+        raw_srcs = list(sources) if sources else list(DEFAULT_SOURCES)
+        has_core = "messages" in raw_srcs
+        has_aux = "messages_aux" in raw_srcs
+        if has_aux:
+            srcs = [s for s in raw_srcs if s in self._specs and s != "messages_aux"]
+            if "messages" not in srcs:
+                srcs.append("messages")
+            msg_surface = "all" if has_core else "aux"
+        else:
+            srcs = [s for s in raw_srcs if s in self._specs]
+            msg_surface = "core"
         mds = [m for m in (modes or DEFAULT_MODES) if m in WEIGHTS]
         notes: list[str] = []
-        per_route_n = int(per_source_limit or limit)
+        if "messages" in srcs:
+            _slabel = {"core": "核心消息（user/assistant 正文）",
+                       "aux": "工具/推理回显（非核心消息）",
+                       "all": "核心消息 + 工具/推理回显（回显降权）"}[msg_surface]
+            notes.append("会话正文检索面：%s；要查工具/推理回显请传 sources=messages_aux"
+                         "（或 messages,messages_aux）" % _slabel)
+        per_route_n = max(MIN_RESULT_LIMIT, int(per_source_limit or limit))
         cfg = getattr(self._r, "_cfg", None)
         archive_mode = resolve_archived_mode(archived, cfg) if cfg is not None else "include"
         explicit_session = (in_session or "").strip()
@@ -981,34 +1421,43 @@ class OmnibusSearcher:
             per_route: dict[tuple[str, str], list[OmnibusHit]] = {}
             degraded: list[dict] = []
             for src in srcs:
-                plan = []
+                # surface=all 时 messages 分两次取（core / aux）再拼接：
+                # 否则 aux 回显会在侧表 top-k 阶段把 core 候选挤掉，后置降权救不回来。
+                surfaces = (["core", "aux"]
+                            if src == "messages" and msg_surface == "all"
+                            else [msg_surface])
+                plan: list[tuple[str, Any]] = []
                 if "vector" in mds and emb is not None:
                     plan.append(("vector",
-                                 lambda s=src, p=policy_ctx: self._vec(
-                                     s, emb, per_n, in_session, p)))
+                                 lambda sf, s=src, p=policy_ctx: self._vec(
+                                     s, emb, per_n, in_session, p, sf)))
                 if "fulltext" in mds:
                     plan.append(("fulltext",
-                                 lambda s=src, p=policy_ctx: self._fulltext(
-                                     s, query, per_n, diag.setdefault(s, {}), in_session, p)))
+                                 lambda sf, s=src, p=policy_ctx: self._fulltext(
+                                     s, query, per_n, diag.setdefault(s, {}), in_session, p, sf)))
                 if "phrase" in mds and src == "messages":
                     plan.append(("phrase",
-                                 lambda s=src, p=policy_ctx: self._phrase(
-                                     s, query, per_n, in_session, p)))
+                                 lambda sf, s=src, p=policy_ctx: self._phrase(
+                                     s, query, per_n, in_session, p, sf)))
                 if "like" in mds and with_like:
                     plan.append(("like",
-                                 lambda s=src, p=policy_ctx: self._like(
-                                     s, query, per_n, in_session, p)))
+                                 lambda sf, s=src, p=policy_ctx: self._like(
+                                     s, query, per_n, in_session, p, sf)))
                 for mode, fn in plan:
-                    # ★ 逐路捕获（#16）：某一路挂了要**说出来**，不能静默返回 0 命中。
-                    #   实测风险：桥持一条长连接，WSL relay 抖一次就可能废掉它 ——
-                    #   那时三路全空，而 UI 显示的是「没搜到」，不是「桥挂了」。
-                    try:
-                        per_route[(src, mode)] = fn()
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("omnibus route failed (%s/%s): %s", src, mode, exc)
-                        degraded.append({"source": src, "route": mode,
-                                         "error": type(exc).__name__ + ": " + str(exc)[:160]})
-                        per_route[(src, mode)] = []
+                    all_hits: list[OmnibusHit] = []
+                    for sf in surfaces:
+                        # ★ 逐路捕获（#16）：某一路挂了要**说出来**，不能静默返回 0 命中。
+                        #   实测风险：桥持一条长连接，WSL relay 抖一次就可能废掉它 ——
+                        #   那时三路全空，而 UI 显示的是「没搜到」，不是「桥挂了」。
+                        try:
+                            all_hits.extend(fn(sf))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("omnibus route failed (%s/%s/%s): %s",
+                                           src, mode, sf, exc)
+                            degraded.append({"source": src, "route": mode,
+                                             "surface": sf,
+                                             "error": type(exc).__name__ + ": " + str(exc)[:160]})
+                    per_route[(src, mode)] = all_hits
 
             return _fold(per_route), per_route, degraded
 
@@ -1027,7 +1476,7 @@ class OmnibusSearcher:
             for src in srcs:
                 try:
                     per_route[(src, "like")] = self._like(
-                        src, query, per_route_n, "", policy_ctx)
+                        src, query, per_route_n, "", policy_ctx, msg_surface)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("omnibus route failed (%s/like): %s", src, exc)
                     degraded.append({"source": src, "route": "like",
@@ -1059,6 +1508,42 @@ class OmnibusSearcher:
                 per_route_n = deep
                 notes.append("去重后仅 %d 条 < limit=%d，已加深取数至每路 %d 条（现 %d 条）"
                              % (before, limit, deep, len(merged)))
+
+        # ── 结果级内容折叠（2026-12-25 P0-1）──
+        # fork 副本 guid 不同但 body_sha256 相同；先把同内容折成一条（元里有 copies），
+        # 再进入 in_context / 工作区 / 归档标注与 rerank —— 否则副本会把 rerank 池
+        # 和显示位全占满（实测 top-8 全是同一份回显的 8 个副本）。
+        if merged:
+            _vals = sorted(merged.values(), key=lambda x: -x.score)
+            _kept, _nfold = _fold_content_copies(_vals)
+            if _nfold:
+                merged = {(h.source, h.record_id): h for h in _kept}
+                notes.append("按 body_sha256 折叠同内容副本 %d 条（保留最高分代表）" % _nfold)
+
+        # ── 检索面标注 / 降权（2026-12-25 P1）──
+        # 默认 surface=core 时 SQL 已排除回显；surface=all 时给 aux 乘低分，
+        # 让核心消息优先（而不是把用户显式要的回显直接删掉）。
+        if merged and "messages" in srcs:
+            _aux_n = 0
+            _fmap = self._fork_map()
+            for h in merged.values():
+                if h.source != "messages":
+                    continue
+                is_core = _is_core_message_meta(h.meta)
+                h.meta["surface"] = "core" if is_core else "aux"
+                if msg_surface == "all" and not is_core:
+                    h.score *= AUX_SCORE_FACTOR
+                    _aux_n += 1
+                _finfo = _fmap.get(self._norm_session_id(str(h.meta.get("session_id") or "")))
+                if _finfo:
+                    h.meta["fork_family"] = _finfo.get("family_id") or ""
+                    h.meta["fork_canonical"] = bool(_finfo.get("is_canonical"))
+                    h.meta["fork_parent"] = _finfo.get("parent_session_id") or ""
+                    h.meta["fork_depth"] = int(_finfo.get("depth") or 0)
+                    h.meta["fork_family_size"] = int(_finfo.get("family_size") or 0)
+            if msg_surface == "all" and _aux_n:
+                notes.append("工具/推理回显 %d 条按 ×%.2f 降权（核心消息优先）"
+                             % (_aux_n, AUX_SCORE_FACTOR))
 
         # ── ④ 上下文窗口（DESIGN #32）──
         #   为什么排在重排之前：要先把候选集确定下来，重排只负责池内顺序。
@@ -1182,6 +1667,7 @@ class OmnibusSearcher:
             "per_route_limit": per_route_n,
             "hard_cap": hard_cap,
             "returned_after_dedup": len(ranked),
+            "messages_surface": msg_surface,
             "degraded_routes": degraded,
             # ★ ④：窗口口径必须可审计——否则「为什么这条没排前面」又变成静默行为。
             "in_context": {"mode": ic_mode, "my_session": my_session,
@@ -1242,6 +1728,8 @@ def format_hits(result: dict[str, Any]) -> str:
             flags += " [已归档]"
         if meta.get("subagent"):
             flags += " [子智能体]"
+        if meta.get("surface") == "aux":
+            flags += " [工具/推理]"
         lines.append(f"[{i}] 「{label_of[h.source]}」score={h.score:.3f} 路由={tag}{flags}")
         if h.source == "messages":
             # ★ 必须给出**完整 guid**：调用方下一步就是 message_neighbors(guid)，
@@ -1251,6 +1739,21 @@ def format_hits(result: dict[str, Any]) -> str:
                 f" · 会话 {meta['session_id'][:20]}… · {meta['ev_type']}/{meta['kind']}"
                 f" · {meta['ev_time']}"
             )
+            copies = meta.get("copies") or []
+            if copies:
+                sess = {str(c.get("session_id") or "") for c in copies
+                        if c.get("session_id")}
+                lines.append(
+                    f"    同内容另见 {len(copies)} 条 / {len(sess)} 个会话副本"
+                    f"（body_sha256 相同，已折叠；如仍要别的副本可换 in_session 或看 copies 元）"
+                )
+            if int(meta.get("fork_family_size") or 0) > 1:
+                lines.append(
+                    f"    fork 家族 {str(meta.get('fork_family') or '')[:20]}…"
+                    f"（{int(meta.get('fork_family_size') or 0)} 场；"
+                    + ("本场 canonical" if meta.get("fork_canonical") else "本场 fork 副本/旁支")
+                    + f"；父={str(meta.get('fork_parent') or '?')[:20]}…）"
+                )
         elif h.source == "draftpad":
             lines.append(f"    笔记 #{h.record_id} · {meta.get('note_key','')[:40]} · {meta['created_at']}")
         else:

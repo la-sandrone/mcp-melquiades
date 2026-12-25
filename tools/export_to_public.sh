@@ -52,6 +52,7 @@ ALLOW_TOOLS=(
   tools/backfill_compaction_v2.py
   tools/verify_archive_v2.py
   tools/backfill_event_surface.py  # T19：离线回填 dsh_event_surface（通用，无个人路径）
+  tools/rebuild_fork_family.py    # P1：重建 dsh_fork_family（通用，无个人路径）
   tools/bench_search.py          # 基准脚本（数据由 --build 从本机库生成，不随包）
   tools/extract_replay_calls.py  # 回查调用抽取器（源目录必须显式 --dir）
   tools/replay/probe_quote_recall.py

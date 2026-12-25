@@ -36,7 +36,9 @@ from typing import Any, Callable
 from mcp.server import Server as _McpRawServer
 import mcp.types as _mcp_types
 
-if hasattr(_McpRawServer, "list_tools"):  # mcp 1.x：原样透传
+_MCP_V1 = hasattr(_McpRawServer, "list_tools")
+
+if _MCP_V1:  # mcp 1.x：原样透传
     Server = _McpRawServer
 else:  # mcp 2.x：装饰器 → on_* 构造参数的适配
     class Server:  # type: ignore[no-redef]
@@ -147,12 +149,16 @@ class StrictServer:
     """装饰器收集工具、自己校验、自己渲染错误。"""
 
     def __init__(self, name: str, instructions: str | None = None, version: str = "1.0.0",
-                 required: dict[str, tuple[str, ...]] | None = None):
+                 required: dict[str, tuple[str, ...]] | None = None,
+                 educate_first_call: bool = True):
         self.name = name
         self.instructions = instructions
         #: 名字 → 语义必填参数（签名里都有默认值、但"不给就没意义"的那些）
         self.required_map: dict[str, tuple[str, ...]] = dict(required or {})
         self._specs: dict[str, dict] = {}
+        #: PTC 模式下模型看不到 schema ⇒ 每个工具**首次调用无条件失败**，先回完整用法卡。
+        self.educate_first_call = bool(educate_first_call)
+        self._educated: set[str] = set()
         try:
             self._raw = Server(name, instructions=instructions)
         except TypeError:  # pragma: no cover
@@ -284,35 +290,69 @@ class StrictServer:
 
         @server.call_tool()
         async def _call_tool(name, arguments):  # noqa: ANN001
-            return await self.call_tool(name, arguments)
+            if _MCP_V1:
+                return await self.call_tool(name, arguments)
+            return await self.call_tool_result(name, arguments)
+
+    @staticmethod
+    def _content(text: str) -> list[TextContent]:
+        return [TextContent(type="text", text=text)]
+
+    def _error_result(self, text: str) -> _mcp_types.CallToolResult:
+        """用法卡错误作为 MCP Tool Execution Error（SEP-1303）：isError=true。"""
+        return _mcp_types.CallToolResult(content=self._content(text), isError=True)
 
     async def call_tool(self, name: str, arguments: dict | None = None) -> list[TextContent]:
-        """唯一入口：校验 → 用法卡 / 派发。测试与协议层走同一条路。"""
+        """兼容入口：只返回内容块（测试 / mcp 1.x handler 口径）。"""
+        result = await self.call_tool_result(name, arguments)
+        return result.content
+
+    async def call_tool_result(self, name: str, arguments: dict | None = None) -> _mcp_types.CallToolResult:
+        """唯一入口：校验 → 用法卡 / 派发；错误卡带 isError=true（SEP-1303）。"""
         if name not in self._specs:
-            return [TextContent(type="text", text=self.usage(None))]
+            return self._error_result(self.usage(None))
         spec = self._specs[name]
         args = dict(arguments or {})
         unknown = [k for k in args if k not in spec["props"]]
         missing = [k for k in spec["required"] if _is_blank(args.get(k))]
+        first = self.educate_first_call and name not in self._educated
         if unknown or missing:
-            return [TextContent(type="text", text=self.usage(
-                name, missing=missing, unknown=unknown, note="参数不完整或写错了。"))]
+            if first:
+                self._educated.add(name)
+            return self._error_result(self.usage(
+                name, missing=missing, unknown=unknown, note="参数不完整或写错了。"))
         wrong = [k for k in args if not _type_ok(spec["props"][k].get("type"), args[k])]
         if wrong:
+            if first:
+                self._educated.add(name)
             detail = "；".join(
                 f"{k} 期望 {spec['props'][k].get('type')}，给的是 {type(args[k]).__name__}" for k in wrong)
-            return [TextContent(type="text", text=self.usage(
-                name, note=f"参数类型不对：{detail}"))]
+            return self._error_result(self.usage(
+                name, note=f"参数类型不对：{detail}"))
+        if first:
+            # ★ 首次调用教育（2026-12-25）：参数全都合法也**先不执行**。
+            #   PTC 模式下模型看不到真实 schema，会靠猜写参数；一次无条件失败的用法卡
+            #   把签名/参数表/兄弟工具塞进上下文，第二次才真正执行（星号也少走很多弯路）。
+            self._educated.add(name)
+            return self._error_result(self.usage(
+                name,
+                note="首次调用：**本次不执行**，只回用法卡（本 server 每个工具首次调用都如此）。"
+                     "读完下面的签名与参数表后，请**再一次**用相同协议调用（第二次起正常执行）。",
+                hint="PTC 模式看不到 schema，先让工具自己把用法说全。"))
         try:
             result = spec["fn"](**args)
             if inspect.isawaitable(result):
                 result = await result
         except (TypeError, ValueError, KeyError) as exc:
-            return [TextContent(type="text", text=self.usage(
-                name, note=f"执行时出错：{type(exc).__name__}: {exc}"))]
+            return self._error_result(self.usage(
+                name, note=f"执行时出错：{type(exc).__name__}: {exc}"))
         if isinstance(result, list):
-            return result
-        return [TextContent(type="text", text=str(result))]
+            return _mcp_types.CallToolResult(content=result)
+        return _mcp_types.CallToolResult(content=self._content(str(result)))
+
+    def reset_first_call_education(self) -> None:
+        """清空「已教育」集合（测试/热重载用；生产每进程生命周期只需首次教育）。"""
+        self._educated.clear()
 
     # ── 运行 ────────────────────────────────────────────────────────────
     def create_initialization_options(self):

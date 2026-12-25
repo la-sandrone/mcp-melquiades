@@ -76,12 +76,19 @@ def test_my_session_marks_unshadowed_hits():
     me = "session-fc815d60-8bf2-4723-b2fb-d64ce5829a55"
     db = _StubDB(shadowed=[10, 11])
     s = OmnibusSearcher(_StubRetriever(db))
-    merged = {("messages", "g7"): _hit(me, 7), ("messages", "g10"): _hit(me, 10)}
+    # 窗口起点 = max(遮蔽 seq) + 1 = 12 ⇒ 12 在窗口内、10 不在；
+    # 7 虽不在遮蔽集里但我们已把判据改成「窗口起点之后」——压缩点之前的都不算。
+    merged = {
+        ("messages", "g7"): _hit(me, 7),
+        ("messages", "g10"): _hit(me, 10),
+        ("messages", "g12"): _hit(me, 12),
+    }
     n_ic, n_shadow = s._mark_in_context(merged, me)
     assert n_shadow == 2
-    assert n_ic == 1                                   # seq=7 未压 ⇒ 窗口内
-    assert merged[("messages", "g7")].in_context is True
+    assert n_ic == 1                                   # 只有 seq=12 在窗口内
+    assert merged[("messages", "g7")].in_context is False
     assert merged[("messages", "g10")].in_context is False
+    assert merged[("messages", "g12")].in_context is True
 
 
 def test_mark_only_targets_given_session():

@@ -109,18 +109,20 @@ def normalize_with_map(text: str) -> tuple[str, list[int]]:
     return "".join(out), idx
 
 
-def compile_quote(query: str) -> Pattern[str]:
+def compile_quote(query: str, min_chars: int = MIN_QUOTE_CHARS) -> Pattern[str]:
     """把查询编译成「字间允许标点」的正则。
 
     为什么不在原文上做归一：归一要先重写 1.7 GB 文本（32 MB/s ⇒ 一分钟），
     而把**查询**（几十字）编译成正则几乎免费，扫的时候走 C 层的字面前缀快扫。
 
-    抛 ValueError：低于 MIN_QUOTE_CHARS（调用方必须把它变成显式错误，不许静默空手）。
+    抛 ValueError：低于 min_chars（默认 MIN_QUOTE_CHARS；限定到单个会话时调用方可
+    传 3 —— 「联邦制」这类 3 字区分词在单文件扫描下不会引爆全库）。
     """
     needle = normalize(query)
-    if len(needle) < MIN_QUOTE_CHARS:
+    min_chars = max(1, int(min_chars))
+    if len(needle) < min_chars:
         raise ValueError(
-            f"query 归一后只有 {len(needle)} 个有效字符（至少 {MIN_QUOTE_CHARS}）；"
+            f"query 归一后只有 {len(needle)} 个有效字符（至少 {min_chars}）；"
             "太短会命中全库。请给一段原话，或改用 omnia_search 走语义路。"
         )
     body = _JUNK_GAP.join(re.escape(ch) for ch in needle)
@@ -177,14 +179,34 @@ def _line_of(text: str, off: int) -> str:
 
 def _parse_line(line: str) -> tuple[Optional[int], str]:
     """从一行 jsonl 取 (seq, ev_type)。取不到就给 (None, "")，不抛。"""
+    seq, ev_type, _root = _parse_line_meta(line)
+    return seq, ev_type
+
+
+def _parse_line_meta(line: str) -> tuple[Optional[int], str, str]:
+    """从一行 jsonl 取 (seq, ev_type, echo_root)。
+
+    echo_root 把同一次工具调用的多层记录（tool/call 参数、tool/ptc-dispatch 子结果、
+    tool/result 汇总）归到同一个根调用 id 上，供同源回显折叠使用。拿不到就给空串。
+    """
     try:
         ev = json.loads(line)
     except Exception:  # noqa: BLE001 —— 截断/半帧行是正常现象，不该炸整轮
-        return None, ""
+        return None, "", ""
     if not isinstance(ev, dict):
-        return None, ""
+        return None, "", ""
     s = ev.get("seq")
-    return (s if isinstance(s, int) else None), str(ev.get("type") or "")
+    typ = str(ev.get("type") or "")
+    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    root = ""
+    if typ == "tool/call":
+        root = str(data.get("callId") or "")
+    elif typ in ("tool/ptc-dispatch", "tool/ptc-dispatch-start"):
+        root = str(data.get("rootCallId") or "")
+    elif typ == "tool/result":
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        root = str(msg.get("toolCallId") or data.get("toolCallId") or "")
+    return (s if isinstance(s, int) else None), typ, root
 
 
 @dataclass
@@ -197,6 +219,12 @@ class QuoteHit:
     ev_type: str
     offset: int
     snippet: str
+    # 同一事件内 debug 命中次数（一个 assistant 消息可能在 reasoning/tool-arg 里重复出现）
+    occurrences: int = 1
+    # 同一根工具调用的其他回显事件被折叠进来的数量（tool/call + ptc-dispatch + tool/result）
+    folded: int = 0
+    # 同源回显根调用 id（见 _parse_line_meta）；空串表示不是工具事件
+    echo_root: str = ""
 
 
 @dataclass
@@ -259,22 +287,45 @@ def scan_log(
     raw_sid = session_id_from_path(path)
     sid = raw_sid if raw_sid.startswith("session-") else "session-" + raw_sid
     hits: list[QuoteHit] = []
+    seen_lines: set[int] = set()
+    line_hit: dict[int, QuoteHit] = {}
+    echo_hit: dict[str, QuoteHit] = {}
+    full = False
     for m in pattern.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if line_start in seen_lines:
+            # 同一事件里的第 2..N 次匹配：不新增行，只累加该事件命中次数
+            prev = line_hit.get(line_start)
+            if prev is not None:
+                prev.occurrences += 1
+            continue
+        if full:
+            break
+        seen_lines.add(line_start)
         line = _line_of(text, m.start())
-        seq, ev_type = _parse_line(line)
+        seq, ev_type, echo_root = _parse_line_meta(line)
+        # 同源回显折叠：同一次工具调用的多层事件只保留第一条（通常是 tool/call 或首条结果）
+        if echo_root and echo_root in echo_hit:
+            echo_hit[echo_root].folded += 1
+            continue
         snippet = _body_snippet(line, needle) if needle else ""
         if not snippet:
             snippet = _snippet(text, m.start(), m.end())
-        hits.append(QuoteHit(
+        h = QuoteHit(
             path=path,
             session_id=sid,
             seq=seq,
             ev_type=ev_type,
             offset=m.start(),
             snippet=snippet,
-        ))
+            echo_root=echo_root,
+        )
+        if echo_root:
+            echo_hit[echo_root] = h
+        line_hit[line_start] = h
+        hits.append(h)
         if len(hits) >= limit:
-            break
+            full = True
     return hits, n_lines, len(text)
 
 
@@ -286,6 +337,7 @@ def scan_logs(
     per_source: int = 0,
     workers: int = DEFAULT_WORKERS,
     max_files: int = 0,
+    min_chars: int = MIN_QUOTE_CHARS,
 ) -> tuple[list[QuoteHit], QuoteScanStats]:
     """扫多个会话日志（线程池；每个文件内部顺序扫、命中满额即停）。
 
@@ -300,7 +352,7 @@ def scan_logs(
 
     抛 ValueError：query 归一后太短（见 compile_quote）。
     """
-    pattern = compile_quote(query)
+    pattern = compile_quote(query, min_chars=min_chars)
     needle = normalize(query)
     stats = QuoteScanStats()
     t0 = time.monotonic()
@@ -366,4 +418,3 @@ def group_by_session(
         if len(bucket[h.session_id]) < per_session:
             bucket[h.session_id].append(h)
     return [(sid, bucket[sid]) for sid in order]
-

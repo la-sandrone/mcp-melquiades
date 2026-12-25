@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 
 from melquiades.dbcore import MariaDB
 from melquiades.schema import ZERO_VECTOR
-from melquiades.tokenizer import tokenize
+from melquiades.tokenizer import tokenize_cjk_ub_v2
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ def backfill_tokenized(
 
     for i, row in enumerate(rows, 1):
         try:
-            tok = tokenize(row.get("content") or "")
+            tok = tokenize_cjk_ub_v2(row.get("content") or "")
             db.execute(
                 f"UPDATE {table} SET content_tokenized=? WHERE id=?",
                 (tok, row["id"]),

@@ -299,21 +299,21 @@ def build_cjk_boolean(query: str) -> str:
 
     · 单字 CJK → `+字`
     · 多字 CJK → 全部 bigram 用 AND 串起来（"+绘图 +图工 +工具"）
-    · 英文/数字 → `+原词`
+    · 英文/数字/标识符 → `+词`
 
-    与 tokenize_cjk_ub 必须保持同一套切分规则，否则查询侧拼出的 token
-    在索引里根本不存在。
+    ★ 2026-12-25：与 tokenize_cjk_ub_v2 共用 iter_chunks（同一套 v2 切分规则）。
+      旧实现用 _CJK_CHUNK_RE：拉丁/数字紧邻汉字时会把汉字吞进一个 token，
+      查询侧与 rebuilt(v2) 的索引侧对不上 —— 表现为「明明有却搜不到」。
     """
     terms: list[str] = []
-    for cjk, other in _CJK_CHUNK_RE.findall(query or ""):
-        chunk = cjk or other
-        if cjk:
+    for is_cjk, chunk in iter_chunks(query or ""):
+        if is_cjk:
             if len(chunk) == 1:
                 terms.append("+" + chunk)
             else:
                 terms.extend("+" + chunk[i:i + 2] for i in range(len(chunk) - 1))
         else:
-            terms.append("+" + chunk)
+            terms.extend("+" + w for w in _WORD_ONLY_RE.findall(chunk))
     return " ".join(terms)
 
 
@@ -350,6 +350,7 @@ def build_cjk_boolean(query: str) -> str:
 
 _CJK_SPLIT_RE = re.compile(f"([{_CJK_HAN}]+)")
 _WORD_ONLY_RE = re.compile(r"\w+")
+_CJK_SPACE_RE = re.compile(f"(?<=[{_CJK_HAN}])\\s+(?=[{_CJK_HAN}])")
 
 
 def iter_chunks(text: str):
@@ -382,6 +383,56 @@ def tokenize_cjk_ub_v2(text: str) -> str:
         else:
             out.extend(_WORD_ONLY_RE.findall(part))
     return " ".join(out)
+
+
+def cjk_query_variants(query: str, stopwords=()) -> list[str]:
+    """返回查询变体列表：[原查询] 或 [原查询, 去单字虚词边界变体]。
+
+    为什么需要变体（2026-12-25）：bigram 查询把「墨西哥的联邦制」切成
+    `墨西 西哥 哥的 的联 联邦 邦制`——「的」两侧的跨词 bigram 是噪声
+    （`的联` df=670，比区分词 `联邦制` df=264 还常见）。
+    但**不能直接删「的」**（会伤「目的论」「的确」这类词），所以生成第二个
+    对照查询（「墨西哥 联邦制」），由调用方与原查询做 RRF/加权融合。
+
+    护栏：只替换**夹在两个汉字之间**的单字停词；切开后至少两段且每段 >=2 字
+    （「目的论」「为了」切开只剩单字 ⇒ 不生成变体，避免造单字噪声）。
+    """
+    text = query or ""
+    if not text:
+        return [text]
+    particles = {w for w in (stopwords or ()) if len(w) == 1}
+    if not particles:
+        return [text]
+    chars = list(text)
+    hit = False
+    for i, ch in enumerate(chars):
+        if (ch in particles and 0 < i < len(chars) - 1
+                and _CJK_SPLIT_RE.fullmatch(chars[i - 1])
+                and _CJK_SPLIT_RE.fullmatch(chars[i + 1])):
+            chars[i] = " "
+            hit = True
+    if not hit:
+        return [text]
+    raw = "".join(chars)
+    variant = " ".join(raw.split())
+    segs = [s for s in raw.split() if s]
+    if len(segs) < 2 or any(len(s) < 2 for s in segs):
+        return [text]
+    return [text, variant] if variant and variant != text else [text]
+
+
+def build_cjk_phrase_v2(query: str, stopwords=()) -> str:
+    """短语路用的查询表达式：先拼合汉字间空白，再切成 **连续 bigram 序列**。
+
+    为什么必须拼合汉字间空白（2026-12-25 实测）：索引里汉字段的 token 顺序是
+    「unigram 串 + bigram 串」。查询「墨西哥 联邦制」若按两个块切，只得到
+    `墨西 西哥 联邦 邦制`（缺跨块 bigram `哥联`），而正文「墨西哥联邦制」
+    的 bigram 串是 `墨西 西哥 哥联 联邦 邦制` ⇒ 短语恒 0 命中。
+    拼合后的连续 6 字 → 5 个 bigram，正好能走短语路（≤PHRASE_MAX_TOKENS）。
+    """
+    cleaned = _CJK_SPACE_RE.sub("", query or "")
+    expr = build_cjk_query_v2(cleaned, stopwords)
+    return " ".join(t for t in expr.split() if t and '"' not in t)
 
 
 # ══════════════════════════════════════════════════════════════════════════

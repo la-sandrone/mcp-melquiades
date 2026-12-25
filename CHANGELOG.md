@@ -5,6 +5,148 @@
 
 ---
 
+## 2026-12-25 — P1.1 检索题治理：虚词边界变体 / 短语路扩容 / token_df 稀有词 / 最少 5 条
+
+### 动机
+
+坏例「墨西哥的联邦制」暴露：区分词 联邦制 在 core df=264（墨西哥 2636），
+但 bigram 查询把「的」两侧的 `哥的`(df255)/`的联`(df670) 也带进来；短语路因 6 token
+被上限 3 跳过；且 `墨西哥 联邦制` 拼合前的短语因缺跨块 bigram `哥联` 恒 0 命中。
+同时 `session_grep_quote('联邦制')` 被 ≥4 字下限直接拒（归档 seq 3463 现场）。
+
+### 变更
+
+- `tokenizer.py`：`cjk_query_variants`（仅夹在两个汉字之间的单字停词切空格；切开后必须
+  ≥2 段且每段 ≥2 字，所以 目的论/的确/为了了解 不生成变体）；`build_cjk_phrase_v2`
+  拼合汉字间空白再取连续 bigram（`墨西哥 联邦制` → `墨西 西哥 哥联 联邦 邦制`）。
+- `omnibus.py`：`_fulltext` / `_phrase` 对变体列表逐个执行并 RRF 融合（K=60）；
+  `PHRASE_MAX_TOKENS` 3→5；消息 core 接入稀有词必选：`token_df` 查 df≤600 的最稀有 token，
+  跳过含单字停词的 bigram 与封顶项，以 `+rare rest` BOOLEAN 查询；返回 <5 条自动退回 NL。
+  实测 `墨西哥的联邦制`：短语 target rank2、全文 rank3、默认融合 no-rerank rank2、rerank rank4；
+  自动选中 `邦制`(df266)，不再被 `哥的`(df255) 噪声带走。
+- `search()`：`messages,messages_aux` 时 messages 路由分 core/aux 两次取数再拼接，避免 aux
+  在侧表 top-k 阶段挤掉 core 候选（`墨西哥的联邦制` 在 core / all 下均 rank4）。
+- `melquiades/token_df.py`：表 `dsh_token_df(scope,token,df,capped,computed_at_ms)`；
+  scope=messages_core 按需 FULLTEXT 计数并封顶 1001，缓存 7 天；live 已建表并写入首批 token。
+- **每类查询结果最少 5 条**：`OmnibusSearcher.search` 的 limit/per_source_limit 下限 5，
+  并贯穿 `omnia_search`、`draftpad_find/browse`、`archive_find/list`、`session_grep_quote`
+  （per_session 也下限 5）、`compaction_grep`；server 工具描述同步写明下限。
+- `session_grep_quote`：指定 `session=` 时归一后有效字符下限 4→3（仅单会话扫描；137ms 量级），
+  实测 `scan_logs(query='联邦制', min_chars=3)` 在 75278311 日志命中 5 条 / 85 ms。
+- `tools/bench/bad_cases.json` 增加 `2026-12-25-mexico-federalism`：query 墨西哥的联邦制，
+  aliases 墨西哥 联邦制 / 墨西哥联邦制，目标 seq=3566；默认 rerank 下三者 rank 4/2/2。
+  原 提瓦特 坏例仍缺目标（core 候选深度/embedding 另案）。
+- 测试：新增 `tests/test_token_df.py`；`test_tokenizer.py` 加变体与短语拼合；
+  `test_quote.py` 加 scoped 3 字；`test_surface.py` 加 limit 下限 5。全量 pytest 通过。
+
+### 基准
+
+- 金标 12 条（默认 rerank）：@5=12/12、@10=12/12、@20=12/12、MRR=0.903
+  （P1 前基线 @5=11/12、MRR=0.931；12 条小样本，金标扩到 30–50 仍是欠账）。
+- 坏例 2 条（默认 rerank）：`墨西哥的联邦制` rank4，`墨西哥 联邦制`/`墨西哥联邦制` rank2；
+  `提瓦特 小号墨西哥` 四个别名 messages 目标仍未进 top-20（未回归）。
+- 重放 200 条（默认 rerank，按当年工具路径）：recall@20=0.510、命中率 93.0%、MRR=0.674。
+  195 条 draftpad_find + 5 条 archive_find 基本不经本轮改动路径；其中 1 次 archive_find 的
+  messages/fulltext 路由在跑批时遇 DB `Lost connection`（显式 degraded，未静默）。
+
+### 重启后 live 验证（2026-12-25 20:42 重启 MCP）
+
+- 首次调用 omnia_search 回用法卡（isError）；第二次正常执行。
+- `omnia_search("墨西哥的联邦制", limit=2, archived="include")`：返回 20 条，目标 seq=3566
+  rank 2（第 1 名 86b4c4ab 为同主题旧索引摘要）；fork 家族/副本折叠/检索面 notes 正常。
+- `session_grep_quote("联邦制", session=75278311-…, limit=2, per_session=2)`：返回 5 条 / 92 ms
+  （单会话 3 字下限 + 最少 5 条生效）。
+- `draftpad_find("墨西哥 联邦制", limit=2)`：返回 5 条（下限 5 生效）。
+- 顺手修正 `retrieval.py` 全文无命中时过时的 `innodb_ft_min_token_size=3` 文案。
+
+---
+## 2026-12-25 — P1 检索面治理（messages core/aux）与 fork 家族 canonical 表
+
+### 动机
+
+P0 折叠掉同内容副本后，坏例「提瓦特 小号墨西哥」仍不进 top-20：dsh_message 1.09M 行里
+核心正文（user/assistant 文本，~248k）与 reasoning（~230k）/ tool*（~500k）混在同一个
+FULLTEXT/向量索引里；同时 fork 关系无表可查，只能逐次在 in_context 用锚点临时猜。
+
+### 变更
+
+- `omnibus.py` 检索面（2026-12-25）：`_event_filter_sql` 把事件白名单与检索面合成一条 SQL
+  条件（core = `ev_type IN ('user/message','assistant/message') AND kind='text'`，aux = NOT core，
+  all = 不限；白名单外事件仍排除），侧表（vec/fts）分支 JOIN 主表使过滤发生在 LIMIT 之前；
+  `_source_extra` / `_hydrate` / `_vec` / `_fulltext` / `_phrase` / `_like` 全部传 surface。
+  默认 core；`sources` 支持伪源 `messages_aux`（只回显）与同时给 `messages,messages_aux`
+  （全查并把 aux ×0.35 降权）；notes/stats 记录 `messages_surface`，结果标 `[工具/推理]`。
+  `search()` 的 notes 明确提示如何查回显。新增 `tests/test_surface.py`。
+- `fork_family.py`（新）+ `tools/rebuild_fork_family.py`：表 `dsh_fork_family`
+  （session_id PK, family_id, parent_session_id, inherited_event_count, depth, is_canonical,
+  family_size, created_at_ms, computed_at, method）。用 projcache `inheritedEventCount` 界定
+  前缀，锚点取继承前缀末尾 8 个 `(seq, body_sha256)`，≥7 命中连边，union-find 成家族；
+  根取 inherited 最小（并列取 createdAt 最早）；parent 取共享锚点且 inherited 严格更小的最大者。
+  已实跑：439 会话 / 280 家族 / 159 个 fork 会话 / 2,690 条共享前缀边。实测 75278311 属于
+  family=6aea16c3…（42 场），parent=96307dae…，inherited=3007，depth=22；3c7edb60 同家族
+  （inherited=2524）。
+- `omnibus.py` 接入 fork 表：命中 meta 增加 fork_family/fork_canonical/fork_parent/fork_depth/
+  fork_family_size；format_hits 对多会话家族显示 canonical/父；`_lineage_shadow_seqs` 额外沿
+  parent 链合并祖先 < inherited 的遮蔽 seq（75278311 遮蔽 193→649，含 2071）。
+  新增 `tests/test_fork_family.py`。
+- 坏例基线重测：`提瓦特 小号墨西哥` 的 top-20 仍无目标原话（rank 550 in core NL fulltext），
+  但 top 结果已从工具回显变成核心消息；draftpad 1908/1962 仍不在 top-20。
+
+---
+
+## 2026-12-25 — P0 检索质量：内容折叠 / 原话去重 / 归档回退 / in_context 窗口 / 首次调用教育 + P1 分词统一
+
+### 动机
+
+复盘 session 75278311 turn 122–124 的检索：fork 副本占满结果（81.8% 消息正文重复；关键句
+横跨 27 个会话；fulltext top-8 是同一份 15KB 工具回显的 8 个副本），目标 user/message 的
+BM25 排名被 7,266 条自身回显压到下面；`session_grep_quote` 同一事件内重复命中 9 次却占满
+每场名额；`archive_fetch` 对非连续遮蔽集按 seq 检索全拒；`session_event_read` 对裸 uuid
+误报「outside caller workspace」；`in_context` 在 fork 下因只读本会话遮蔽集而反向 demote；
+draftpad/compaction 的 `content_tokenized` 约 2/3 仍是 jieba 词切，而查询侧按 bigram AND，
+导致相关笔记（如 id1908）全文路 0 命中、只能靠向量噪声。
+
+### 变更
+
+- `omnibus.py`：messages 源带回 `body_sha256`；每条路多取 4× 候选后按内容哈希折叠（再做
+  一次跨路折叠），代表记录保留最高分并汇总 `matched_by`/`copies`；结果里显示「同内容另见
+  N 条 / M 个会话副本」。
+- `quote.py` / `server.py`：`session_grep_quote` 每个事件只产一条（附本事件命中次数），同
+  一工具调用（`tool/call` / `ptc-dispatch` / `tool/result`）按 `callId`/`rootCallId`
+  折叠同源回显；`per_session` 按事件数计。
+- `server.py`：`archive_fetch` 对同一会话日志里存在但不在本档案遮蔽集的 seq 显式标注并
+  回退读源日志；找不到时列出合法 seq 指针；`archive_list` 明示 seq 散点是否连续。
+- `omnibus.py`：`in_context` 改为「seq > 最大被压 seq（沿 fork 血缘合并父会话前缀内遮蔽）」；
+  血缘用 projcache `inheritedEventCount` 做边界、继承前缀末尾锚点事件找共享前缀会话。
+  工具描述改为「my_session 先调 session_info()」——本部署 system prompt 不写会话 id。
+- `strict_server.py`：新增 `educate_first_call`（默认开，环境变量
+  `MELQUIADES_FIRST_CALL_EDUCATION=0` 可关）：每工具首次合法调用只回用法卡不执行（非法
+  调用本来就回用法卡）；`reset_first_call_education()`。C 语言式参数校验保持（未知键/缺必填/
+  错类型一律用法卡）。错误卡/首次调用卡改以 MCP `CallToolResult(isError=true)` 返回
+  （SEP-1303）：DSH mcp-client 会转成 `McpToolError(MCP_TOOL_ERROR)`，模型仍能看到卡全文；
+  `call_tool_result()` 给出带 `is_error` 的完整结果，`call_tool()` 保留内容块列表兼容旧调用。
+- 分词统一：`draftpad_write`/`draftpad_amend`、`harvest/store.insert_compaction`、
+  `backfill.backfill_tokenized` 改用 `tokenize_cjk_ub_v2`；`build_cjk_boolean` 与 v2 切分
+  对齐（`iter_chunks`）。已重建 `draftpad`（2062 行）与 `dsh_compaction`（282 行）的
+  `content_tokenized`；验证 id1908/1962 现可被全文路命中。
+- 外部补丁（非本仓）：`@deepseek-ai/dsh-tool-session-query` 的 `targetId` 接受
+  裸 uuid（自动补 `session-`），`authorizeTarget` 区分 NOT_FOUND 与 UNAUTHORIZED 并在
+  未授权消息提示正确格式（lib/index.js + src/workspace-access.ts）。运行时实际加载的是
+  `原始代码研究/v0.3.0-rc.2/packages/experimental/tool-session-query`（不是 profile 的
+  node_modules 副本）——两处均已补，需重启 DSH 生效。
+- 坏例回归集：新增 `tools/bench/bad_cases.json`（`提瓦特 小号墨西哥`：期望原话
+  guid=346056…（3c7edb60 seq 2071）、draftpad 1908/1962、压缩段 2450），
+  `tools/bench_search.py --bad-cases` 输出各目标名次；2026-12-25 修复前基线：2450 第 1 名，
+  其余 target 未进 top-20。另修一处装饰器错位（helper 插在 `@mcp.tool` 与 `def archive_fetch`
+  之间，导致注册成 `_seq_preview` 而 `archive_fetch` 掉线），并加回归测试。
+
+### 验证
+
+- `tests/test_content_fold.py`（新增）、`test_quote.py`、`test_in_context.py`、
+  `test_tokenizer.py`、`test_tool_descriptions.py` 更新并通过全量 pytest。
+
+---
+
 ## 2026-12-23 — 检索默认排除已归档会话与 subagent 子会话（`archived` 口径）
 
 ### 动机

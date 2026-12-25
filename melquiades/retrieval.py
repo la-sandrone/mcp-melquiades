@@ -413,8 +413,8 @@ class Retriever:
             meta.counts[MODE_FULLTEXT] = len(fh)
             if not fh and not any("全文路失败" in n for n in meta.notes):
                 meta.notes.append(
-                    "全文路无命中（innodb_ft_min_token_size=3：2 字中文词不进"
-                    "索引，纯 2 字词请改用 keyword 路）")
+                    "全文路无命中（当前 tokenized 为 bigram 口径；纯 2 字词或"
+                    "词内子串请改用 keyword 路）")
             self._merge(scored, fh, self._cfg.search.fts_weight,
                        self._cfg.search.rrf_k)
 

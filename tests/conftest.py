@@ -15,10 +15,15 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 
 import pytest
+
+# 测试里默认关掉「首次调用先回用法卡」的教育闸门 —— 否则每个工具的首个断言
+# 拿到的是用法卡而不是业务结果；专门的教育测试自己构造 StrictServer 开它。
+os.environ.setdefault("MELQUIADES_FIRST_CALL_EDUCATION", "0")
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

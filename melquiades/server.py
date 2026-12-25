@@ -42,10 +42,11 @@ from melquiades.session_policy import (
     subagent_keys,
 )
 from melquiades.sqlguard import COLS_COMPACTION, COLS_DRAFTPAD, SqlGuardError
-from melquiades.tokenizer import tokenize
+from melquiades.tokenizer import tokenize_cjk_ub_v2
 from melquiades.omnibus import (
     DEFAULT_MODES as OMNIA_DEFAULT_MODES,
     DEFAULT_SOURCES as OMNIA_DEFAULT_SOURCES,
+    MIN_RESULT_LIMIT,
     OmnibusSearcher,
     format_hits as omnia_format,
 )
@@ -137,7 +138,10 @@ _REQUIRED = {
     "message_neighbors": ("guid",),
 }
 
-mcp = StrictServer("melquiades", required=_REQUIRED)
+_first_call_edu = (os.environ.get("MELQUIADES_FIRST_CALL_EDUCATION", "1")
+                   .strip().lower() not in ("0", "false", "no", "off"))
+mcp = StrictServer("melquiades", required=_REQUIRED,
+                   educate_first_call=_first_call_edu)
 
 # 列清单一律取自 sqlguard 的唯一真相源（整串白名单匹配，禁止手写副本）
 _DRAFTPAD_COLS = COLS_DRAFTPAD
@@ -411,7 +415,7 @@ def draftpad_write(content: str, tags: Optional[list[str]] = None,
                            hint="一条笔记 = 一个字符串；多段用 \n 连接。")
 
     text = content.strip()[: _cfg.draftpad.content_max_chars]
-    tok = tokenize(text)
+    tok = tokenize_cjk_ub_v2(text)
     tag_json = json.dumps(tags or [], ensure_ascii=False)
     note_key = (key or uuid.uuid4().hex[:12]).strip()[: _cfg.draftpad.note_key_max_chars]
     bucket = _bucket()
@@ -451,7 +455,7 @@ def draftpad_write(content: str, tags: Optional[list[str]] = None,
         "参数:\n"
         "  from_id: 起始 id（省略则从最新往前）。\n"
         "  width:   每条取多少字符（默认 400）。\n"
-        "  limit:   最多几条（默认 50）。\n"
+        "  limit:   最多几条（默认 50；下限 5）。\n"
         "  ascending: true=正序(from_id 向后)，false=倒序取最新（默认）。"
     )
 )
@@ -459,7 +463,7 @@ def draftpad_browse(from_id: Optional[int] = None, width: int = 0,
                   limit: int = 0, ascending: bool = False) -> str:
     assert _cfg is not None and _db is not None
     w = int(width or _cfg.draftpad.scan_default_width)
-    n = int(limit or _cfg.draftpad.scan_default_limit)
+    n = max(MIN_RESULT_LIMIT, int(limit or _cfg.draftpad.scan_default_limit))
     n = max(1, min(n, _cfg.draftpad.scan_max_limit))
 
     params: list[Any] = []
@@ -524,7 +528,7 @@ def draftpad_amend(ids: Any, text: str) -> str:
                 "content_tokenized = CONCAT(COALESCE(content_tokenized,''), ' ', ?), "
                 "embedded = 0 "
                 "WHERE id=? AND deleted_at IS NULL",
-                (marker, tokenize(text), rid))
+                (marker, tokenize_cjk_ub_v2(text), rid))
             affected += n
         except Exception as exc:
             errors.append(f"id={rid}: {exc}")
@@ -551,7 +555,7 @@ def draftpad_amend(ids: Any, text: str) -> str:
         "  scope: draftpad(默认) | compaction | all\n"
         "  bucket: 限定主题桶（省略=跨桶，默认行为）\n"
         "  tags:  标签过滤\n"
-        "  limit: 条数（默认 5）\n"
+        "  limit: 条数（默认 5；下限 5）\n"
         "  condition: mode=condition 时的 SQL 条件，如 \"content LIKE '%19.7%'\"\n"
         "  expand: 词表同义词环查询扩展，**默认开**（config.search.vocab_expand_query）。\n"
         "          查 `裁决` 时会并把环里的 `裁定` 一并搜（提召回）；只作用于字面两路。\n"
@@ -582,7 +586,7 @@ def draftpad_find(query: str = "", mode: str = MODE_AUTO,
     # 未显式给 limit 时：模糊/语义模式默认多返回几条（记不清时该多看几条才谈得上挑）
     default_n = (_cfg.search.semantic_default_limit if mode == MODE_VECTOR
                  else _cfg.draftpad.find_default_limit)
-    n = int(limit or default_n)
+    n = max(MIN_RESULT_LIMIT, int(limit or default_n))
     n = max(1, min(n, _cfg.draftpad.find_max_limit))
 
     try:
@@ -709,7 +713,7 @@ def archive_find(query: str = "", mode: str = MODE_AUTO, limit: int = 0,
         return f"ERROR: {exc}"
     default_n = (_cfg.search.semantic_default_limit if mode == MODE_VECTOR
                  else _cfg.draftpad.find_default_limit)
-    n = int(limit or default_n)
+    n = max(MIN_RESULT_LIMIT, int(limit or default_n))
     n = max(1, min(n, _cfg.draftpad.find_max_limit))
     note = ""
     if session:
@@ -816,10 +820,10 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
         "「在 session-X 里搜这句话」的正确工具是它，不是 compaction_grep。\n\n"
         "参数:\n"
         "  query:       要找的原话。**标点无关**（逗号/空格/引号/全半角都不影响），"
-        "归一后须 ≥ 4 个有效字符，否则整个调用 ERROR —— 太短会命中全库。\n"
+        "归一后须 ≥ 4 个有效字符（**指定 session 时 ≥ 3**），否则整个调用 ERROR —— 太短会命中全库。\n"
         "  session:     只扫这一场（session-<uuid> 或 uuid 前缀）。不给 = 扫全部 live 会话。\n"
-        "  limit:       最多返回几条（默认 12）。\n"
-        "  per_session: 每场最多收几条（默认 3）。**收集层**限流，不是显示层截断——"
+        "  limit:       最多返回几条（默认 12；下限 5）。\n"
+        "  per_session: 每场最多收几条（默认 5；下限 5）。**收集层**限流，不是显示层截断——"
         "「当前这场」会因为你把引文写进工具调用而命中暴涨，一上来就把 limit 吃满"
         "（实测 12 条全来自当前的自己），别的场连被扫到的机会都没有。\n"
         "  max_files:   只扫最近的 N 个文件（0 = 全部），用于快速试探。\n"
@@ -835,16 +839,21 @@ def _resolve_session_logs(raw: str, logs: list[str]) -> list[str]:
     )
 )
 def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
-               per_session: int = 3, max_files: int = 0,
+               per_session: int = 5, max_files: int = 0,
                my_session: str = "", archived: str = "") -> str:
     assert _cfg is not None
     from melquiades.harvest.runner import discover_session_logs
     from melquiades.quote import MIN_QUOTE_CHARS, group_by_session, scan_logs
     from melquiades.harvest.reader import session_id_from_path
 
+    scoped = bool((session or "").strip())
+    min_chars = 3 if scoped else MIN_QUOTE_CHARS
+    limit = max(MIN_RESULT_LIMIT, int(limit or 12))
+    per_session = max(MIN_RESULT_LIMIT, int(per_session or MIN_RESULT_LIMIT))
+
     if not (query or "").strip():
         return strict.card(session_grep_quote, missing=["query"],
-                           note="query 要一整句**原话**（≥4 个有效字符，标点无关）。",
+                           note="query 要一整句**原话**（≥4 个有效字符；指定 session 时 ≥3，标点无关）。",
                            hint="只有两三个词的概念查询走 omnia_search；引文/整句走本工具。")
 
     try:
@@ -912,12 +921,13 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
                 f"未命中：按归档口径过滤后当前 home 没有可扫描的会话日志（{_cfg.sessions_path}）。"])
 
     try:
-        hits, stats = scan_logs(logs, query, limit=max(1, int(limit)),
-                                per_source=max(1, int(per_session)),
-                                max_files=max(0, int(max_files)))
+        hits, stats = scan_logs(logs, query, limit=limit,
+                                per_source=per_session,
+                                max_files=max(0, int(max_files)),
+                                min_chars=min_chars)
     except ValueError as exc:
         return (f"ERROR: {exc}\n"
-                f"（本工具要求归一后 ≥ {MIN_QUOTE_CHARS} 个有效字符）")
+                f"（本工具要求归一后 ≥ {min_chars} 个有效字符）")
     except Exception as exc:  # noqa: BLE001
         return f"ERROR: {type(exc).__name__}: {exc}"
 
@@ -960,7 +970,10 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
         groups = [g for g in groups if not g[0].startswith(mine)] + \
                  [g for g in groups if g[0].startswith(mine)]
     out = list(prefix_lines) + [
-        f"命中 {len(hits)} 条 / {len(groups)} 场会话（每场最多显示 {max(1, int(per_session))} 条；{scope}）"]
+        f"命中 {len(hits)} 条 / {len(groups)} 场会话"
+        + (f"（另折叠同源回显 {sum(h.folded for h in hits)} 条；同一事件只计一条）"
+           if any(h.folded for h in hits) else "（同一事件只计一条）")
+        + f"（每场最多显示 {max(1, int(per_session))} 条；{scope}）"]
     for i, (sid, rows) in enumerate(groups, 1):
         tag = "（本场）" if mine and sid.startswith(mine) else ""
         out.append(f"\n[{i}] {sid}{tag}（{len(rows)} 条）")
@@ -969,7 +982,13 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
             out.append(f"    {info}")
         for h in rows:
             seq = h.seq if h.seq is not None else "?"
-            out.append(f"    seq={seq} {h.ev_type or chr(63)}  {h.snippet[:200]}")
+            extra = []
+            if h.occurrences > 1:
+                extra.append(f"本事件内命中 {h.occurrences} 次")
+            if h.folded:
+                extra.append(f"同源回显折叠 {h.folded} 条")
+            suffix = ("（" + "，".join(extra) + "）") if extra else ""
+            out.append(f"    seq={seq} {h.ev_type or chr(63)}  {h.snippet[:200]}{suffix}")
     out.append("\n取原文: archive_fetch(record_id=<该场的段 id>, seq=<上面的 seq>)；"
                "取上下文: message_neighbors(guid, before, after)。")
     return "\n".join(out)
@@ -991,14 +1010,20 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
         "本工具只负责『先找到大概在哪』。\n\n"
         "参数:\n"
         "  query:            查询串。CJK 走 unigram+bigram（单字/任意子串可搜）。\n"
-        "  limit:            **每一路各取多少条**（默认 5，上限 50）。\n"
+        "  limit:            **每一路各取多少条**（默认 5，下限 5，上限 50）。\n"
         "                    ★ 这不是最终返回条数：三路各取 limit 条 → 去重 →\n"
         "                      剩多少给多少，不截断回 limit（确保不漏）。\n"
         "                      所以传 5 常常会拿回 15–25 条，这是有意的。\n"
         "  sources:          限定源，逗号分隔：draftpad / messages / compactions；缺省全搜。\n"
+        "                    ★ messages 默认只搜**核心消息**（user/message + assistant/message 正文，kind=text）；\n"
+        "                      reasoning / tool/call / tool/result / tool/ptc-dispatch 等工具回显默认不搜。\n"
+        "                      要查回显：sources=messages_aux（只回显）或 sources=messages,messages_aux\n"
+        "                      （全查，回显按 ×0.35 降权）。\n"
         "  modes:            限定路，逗号分隔：vector / fulltext / like；缺省三路全开。\n"
         "                    关掉 like 能省时间——会话正文的 LIKE 是 14 万行全表扫（约 1–3 秒）。\n"
-        "  per_source_limit: 覆盖每路取数（一般不用传，默认跟随 limit）。\n"
+        "  per_source_limit: 覆盖每路取数（一般不用传，默认跟随 limit；给了也下限 5）。\n"
+        "  查询侧（2026-12-25）：含单字虚词（的/了…）时自动跑「去虚词边界对照查询」并与原查询\n"
+        "    RRF 融合；连续实体（≤5 bigram）走短语路；core 消息稀有词（df≤600）必选，候选<5 退回 NL。\n"
         "  workspace:        off(默认) / boost(同工作区加权 ×1.25) / filter(只要本工作区)。\n"
         "                    跨工作区找回是常态，**默认不要传 filter**。\n"
         "  cwd:              当前工作区路径（配合 workspace 用；不传则不做工作区处理）。\n"
@@ -1007,9 +1032,10 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
         "                    ★ 只在**确切知道在哪一场**时传。实测收益：一条整句查询,\n"
         "                      全库排名第 221 名 ⇒ 限定到那一场后第 7~8 名。\n"
         "                      不传 = 全库搜（跨工作区找回是常态，别乱限）。\n"
-        "  my_session:       ★ **你自己是哪一场**（system prompt 里「会话 id：session-…」那行）。\n"
-        "                    只用于「上下文窗口」判定：命中若属于**你这一场**且还没被压缩\n"
-        "                    ⇒ 标 in_context（它就在你上文里）。不传 = 不判。\n"
+        "  my_session:       ★ **你自己是哪一场**。先用 session_info() 取当前 session_id，再原样传进来\n"
+        "                    （本部署 system prompt 故意不写会话 id，别去那里找）。只用于「上下文窗口」判定：\n"
+        "                    命中若属于**你这一场**且在最后压缩点之后 ⇒ 标 in_context；\n"
+        "                    fork 子会话会把父会话的遮蔽集一并算入（窗口起点=最大被压 seq+1）。不传 = 不判。\n"
         "                    （session 这个旧参数已删除；传了会直接 ERROR 并指路）\n"
         "                    ⚠ 这两个参数**别搞混**：把要找的那一场传成 my_session，\n"
         "                      就等于把自己要的东西标成「我已经有了」并后置 ——\n"
@@ -1021,9 +1047,13 @@ def session_grep_quote(query: str = "", session: str = "", limit: int = 12,
         "                      exclude 有护栏：全被排除时回退并明说「命中都在你上下文里」。\n\n"
         "  archived:         exclude（默认，按配置）/ include / only —— DSH 已归档会话口径；\n"
         "                    subagent 子智能体会话始终排除。显式 in_session 可搜已归档会话并提示过时。\n\n"
+        "  · 同内容折叠：会话正文按 body_sha256 折叠 fork 副本，只留一条代表；文本结果里\n"
+        "    显示「同内容另见 N 条 / M 个会话副本」（明细见结果对象每条命中的 meta.copies）。\n\n"
+        "  · fork 家族：dsh_fork_family 表（若已重建）标注 canonical / 父会话；命中消息时显示\n"
+        "    「fork 家族 …（N 场；本场 canonical / 副本/旁支）」。\n\n"
         "能力边界（必须知道，否则会误判『库里没有』）:\n"
-        "  · 会话正文（dsh_message）**没有向量列**，该源只走全文+LIKE；\n"
-        "    语义（模糊）召回由草稿纸与压缩摘要承担。\n"
+        "  · 会话正文走 dsh_message_vec 向量侧表 + FULLTEXT；检索面默认 core（user/assistant 正文）,\n"
+        "    reasoning / tool* 回显需显式传 sources=messages_aux。\n"
         "  · 压缩摘要是**有损**的（约 35:1）；命中后必须 archive_expand → archive_fetch\n"
         "    回查原文，不要只读摘要作答。\n"
         "  · **俄文 / 希腊文 / 带变音拉丁文**：非 CJK 查询走 `content` 列的 FULLTEXT\n"
@@ -1056,8 +1086,10 @@ def omnia_search(query: str = "", limit: int = 5, sources: str = "",
     assert _retriever is not None
     srcs = [s.strip() for s in (sources or "").split(",") if s.strip()]
     mds = [m.strip() for m in (modes or "").split(",") if m.strip()]
-    n = max(1, min(int(limit or 5), 50))
+    n = max(MIN_RESULT_LIMIT, min(int(limit or MIN_RESULT_LIMIT), 50))
     ps = max(0, min(int(per_source_limit or 0), 200))
+    if ps:
+        ps = max(MIN_RESULT_LIMIT, ps)
     try:
         searcher = OmnibusSearcher(_retriever)
         res = searcher.search(
@@ -1258,6 +1290,40 @@ def archive_expand(record_id: int, with_excerpts: bool = False) -> str:
     return "\n".join(out)
 
 
+def _seq_preview(seqs, n: int = 30) -> str:
+    arr = sorted(int(s) for s in seqs)
+    if not arr:
+        return "（无）"
+    text = ", ".join(str(x) for x in arr[:n])
+    return text + (f" …（共 {len(arr)} 个）" if len(arr) > n else "")
+
+
+def _fetch_seq_from_source_log(row, seq: int, max_chars: int, reason: str) -> str:
+    """回退：按 seq 从会话原日志取一条事件（即使它不在本档案遮蔽集内）。"""
+    from melquiades.harvest.extract import event_full_text
+    from melquiades.harvest.reader import read_new_lines, split_lines_to_events
+    fp = row.get("file_path") or ""
+    if not fp or not os.path.exists(fp):
+        return ""
+    res = read_new_lines(fp, 0)
+    if res.error:
+        return ""
+    events = split_lines_to_events(res.lines)
+    ev = next((e for e in events if e.get("seq") == int(seq)), None)
+    if ev is None:
+        return ""
+    body = event_full_text(ev) or "（该事件类型无文本内容）"
+    head = (f"⚠ 注：{reason}\n"
+            f"# seq={seq}  type={ev.get('type')}\n"
+            f"# 会话={row.get('dsh_session')}  档案id={row.get('id')}"
+            f"  （回退读取源日志 {len(events)} 条事件）\n\n")
+    tail = ""
+    if len(body) > max_chars:
+        tail = (f"\n\n…（已截断：原文共 {len(body)} 字符，此处显示前 {max_chars}；"
+                f"调大 max_chars 取更多）")
+    return head + body[:max_chars] + tail
+
+
 @mcp.tool(
     description=(
         "archive_fetch(record_id:int, seq:int?, guid:str?, max_chars:int?)→ 取回被遮蔽事件的原文 —— 压缩档案闭环的最后一步。**seq 与 guid 两种入口都行**。\n\n"
@@ -1275,7 +1341,9 @@ def archive_expand(record_id: int, with_excerpts: bool = False) -> str:
         "    传 seq 时会在该档案的代际内自动译成 guid。\n"
         "  · v1 路线（回退）: 旧档案用 seq 指针 + 读**源日志文件**。源日志一旦消失\n"
         "    （实测已有 17 份消失且无备份）此路即断，故仅作回退。\n\n"
-        "安全: 只允许取**该档案遮蔽集内**的指针，越界直接拒绝。\n"
+        "安全: 遮蔽集内的指针从 dsh_message 直取；同一会话日志里存在的其他 seq\n"
+        "      会显式标注「不在本档案遮蔽集」并回退读源日志（不再直接拒绝）。\n"
+        "      guid 越界仍拒绝，并列出合法 seq 指针。\n"
         "注意: 单条 assistant/message 可能含**多个 ContentBlock**（实测一条 11954+5135 字），\n"
         "      默认窗口已按此调大；若仍被截断会显式提示（不静默）。"
     )
@@ -1306,6 +1374,11 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         except Exception:
             allowed_g = set()
         target = (guid or "").strip()
+        legal_seqs = []
+        try:
+            legal_seqs = [int(s) for s in json.loads(row.get("shadowed_seqs") or "[]")]
+        except Exception:
+            legal_seqs = []
         if not target and seq:
             # seq → guid：严格限定在该档案自己的代际内（跨代际 seq 会撞车）
             hit = _db.query_one(
@@ -1314,16 +1387,33 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
                 (v2["session_id"], v2.get("source_gens"), int(seq)))
             target = (hit or {}).get("guid") or ""
             if not target:
+                fb = _fetch_seq_from_source_log(
+                    row, int(seq), max_chars,
+                    f"seq={seq} 不在档案 id={record_id} 的代际"
+                    f"(gens={v2.get('source_gens')}) 的 v2 指针内；已按 seq 回退读源日志。")
+                if fb:
+                    return note_prefix + fb
                 return (f"NOT_FOUND: seq={seq} 在档案 id={record_id} 的代际"
-                        f"(gens={v2.get('source_gens')}) 内没有对应 guid"
-                        f" —— 该 seq 或属别的代际，或本就没有正文块。"
-                        f"可改用 guid 入参，或 archive_expand 看合法指针")
+                        f"(gens={v2.get('source_gens')}) 内没有对应 guid，"
+                        f"源日志里也找不到该 seq。"
+                        f"合法 seq 指针（前 30）：{_seq_preview(legal_seqs)}"
+                        f" —— 可改用 guid 入参，或 archive_expand 看完整指针")
         if not target:
             return (f"REJECTED: 请给 seq 或 guid 之一"
                     f"（本档案 v2 遮蔽 {len(allowed_g)} 条）")
         if target not in allowed_g:
+            if seq:
+                fb = _fetch_seq_from_source_log(
+                    row, int(seq), max_chars,
+                    f"seq={seq} 不在档案 id={record_id} 的遮蔽集内"
+                    f"（本档案遮蔽 {len(allowed_g)} 条）；已按 seq 回退读源日志。"
+                    f"合法 seq 指针（前 30）：{_seq_preview(legal_seqs)}")
+                if fb:
+                    return note_prefix + fb
             return (f"REJECTED: guid={target[:16]}… 不在档案 id={record_id} 的遮蔽集内"
-                    f"（该档案遮蔽 {len(allowed_g)} 条）—— 请用 archive_expand 查合法指针")
+                    f"（该档案遮蔽 {len(allowed_g)} 条）"
+                    f" —— 合法 seq 指针（前 30）：{_seq_preview(legal_seqs)}"
+                    f"；或 archive_expand 看完整指针")
 
         msg = _db.query_one(
             "SELECT guid, session_id, source_gens, seq, ev_type, body "
@@ -1354,9 +1444,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         allowed = set(json.loads(row.get("shadowed_seqs") or "[]"))
     except Exception:
         allowed = set()
-    if int(seq) not in allowed:
-        return (f"REJECTED: seq={seq} 不在档案 id={record_id} 的遮蔽集内"
-                f"（该档案遮蔽 {len(allowed)} 条）—— 请用 archive_expand 查合法 seq")
+    in_allowed = int(seq) in allowed
 
     fp = row.get("file_path") or ""
     if not fp or not os.path.exists(fp):
@@ -1369,9 +1457,15 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
     events = split_lines_to_events(res.lines)
     ev = next((e for e in events if e.get("seq") == int(seq)), None)
     if ev is None:
-        return f"NOT_FOUND: seq={seq} 在该日志中不存在（日志共 {len(events)} 条事件）"
+        return (f"NOT_FOUND: seq={seq} 在该日志中不存在（日志共 {len(events)} 条事件）；"
+                f"本档案合法 seq 指针（前 30）：{_seq_preview(allowed)}")
 
     body = event_full_text(ev) or "（该事件类型无文本内容）"
+    extra = ""
+    if not in_allowed:
+        extra = (f"⚠ 注：seq={seq} 不在档案 id={record_id} 的遮蔽集内"
+                 f"（本档案遮蔽 {len(allowed)} 条）；已按 seq 回退读源日志。"
+                 f"合法 seq 指针（前 30）：{_seq_preview(allowed)}\n")
     head = (f"# seq={seq}  type={ev.get('type')}\n"
             f"# 会话={row.get('dsh_session')}  档案id={record_id}"
             f"  （v1 seq 指针 / 源日志 {len(events)} 条事件 / 本档案遮蔽 {len(allowed)} 条）\n\n")
@@ -1380,7 +1474,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         # 截断必须可见（不静默）—— 否则会像"只看到第一个 ContentBlock"那样误判原文缺失
         tail = (f"\n\n…（已截断：原文共 {len(body)} 字符，此处显示前 {max_chars}；"
                 f"调大 max_chars 取更多）")
-    return note_prefix + head + body[:max_chars] + tail
+    return note_prefix + extra + head + body[:max_chars] + tail
 
 
 @mcp.tool(
@@ -1401,7 +1495,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
         "参数:\n"
         "  record_id: 压缩段 id（可空）。\n"
         "  query:     关键词（jieba 分词，**全部词出现**才算命中）。\n"
-        "  limit:     最多返回几条（默认 5）。\n"
+        "  limit:     最多返回几条（默认 5；下限 5）。\n"
         "  session:   会话 id（session-<uuid> 或裸 uuid 均可）。给了就跨段并查。\n\n"
         "返回: 命中的 seq + 原文片段 + 所属段 id —— 再用 archive_fetch(段id, seq) 取全文。\n"
         "★ 未命中时**必定给出覆盖率诊断**（共 N 条事件 / 档案覆盖 M 条 / 实际 seq 跨度），\n"
@@ -1413,6 +1507,7 @@ def archive_fetch(record_id: int, seq: int = 0, guid: str = "",
 def compaction_grep(record_id: int = 0, query: str = "", limit: int = 5,
                  session: str = "") -> str:
     assert _db is not None
+    limit = max(MIN_RESULT_LIMIT, int(limit or MIN_RESULT_LIMIT))
     from melquiades.harvest.extract import event_full_text
     from melquiades.harvest.reader import read_new_lines, split_lines_to_events
     from melquiades.tokenizer import split_keywords
@@ -1591,9 +1686,9 @@ def _resolve_session(raw: str) -> tuple[str, str]:
         "「未命中被读成整场没有」的上游病根。\n\n"
         "参数:\n"
         "  session: 会话 id（session-<uuid> 或裸 uuid）。\n"
-        "  limit:   最多列几段（默认 20）。\n\n"
-        "返回: 每段一行（id / turn / 时间 / 遮蔽数 / **真实 seq 跨度** / 摘要首句）。\n"
-        "★ 真实 seq 跨度按 shadowed_seqs 现算；shadowedRange 是 surface 位置，**不是 seq**。"
+        "  limit:   最多列几段（默认 20；下限 5）。\n\n"
+        "返回: 每段一行（id / turn / 时间 / 遮蔽数 / **真实 seq 散点** / 摘要首句）。\n"
+        "★ 真实 seq 散点按 shadowed_seqs 现算（会明示连续/非连续）；shadowedRange 是 surface 位置，**不是 seq**。"
     )
 )
 def archive_list(session: str = "", limit: int = 20) -> str:
@@ -1602,7 +1697,7 @@ def archive_list(session: str = "", limit: int = 20) -> str:
     if err:
         return err
     # ★ 段 id 与 seq 都是**会话内**编号，跨会话会撞号 ⇒ 必须钉住会话。
-    n_lim = max(1, min(int(limit or 20), 100))
+    n_lim = min(max(MIN_RESULT_LIMIT, int(limit or 20)), 100)
     rows = _db.query(
         "SELECT id, turn_no, compaction_id, occurred_at, shadowed_count, "
         "shadowed_seqs, shadowed_range_start, shadowed_range_end, summary "
@@ -1621,7 +1716,14 @@ def archive_list(session: str = "", limit: int = 20) -> str:
                    if isinstance(s, int)]
         except Exception:  # noqa: BLE001
             arr = []
-        span = f"{min(arr)}..{max(arr)}" if arr else "（无指针）"
+        if arr:
+            lo, hi = min(arr), max(arr)
+            contiguous = (len(arr) == hi - lo + 1)
+            span = (f"{lo}..{hi}（{len(arr)} 个，"
+                    + ("连续" if contiguous else "**非连续散点**，可取的 seq 见 archive_expand")
+                    + "）")
+        else:
+            span = "（无指针）"
         head = " ".join((r.get("summary") or "").split())[:60]
         out.append(f"[{int(r['id'])}] t{r.get('turn_no')} | {str(r.get('occurred_at'))[:19]}"
                    f" | {r.get('shadowed_count')} | seq {span}"

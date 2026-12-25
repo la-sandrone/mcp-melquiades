@@ -68,6 +68,9 @@ def test_schema_stays_open_on_purpose(server_module):
 def test_no_internal_helper_exposed(server_module):
     names = {t.name for t in _tools(server_module)}
     assert "_message_neighbors_text" not in names
+    assert "_seq_preview" not in names
+    # 2026-12-25 回归：辅助函数插在 @mcp.tool 与 def archive_fetch 之间会顶替注册
+    assert "archive_fetch" in names
     for tool in _tools(server_module):
         assert "db" not in (_schema(tool).get("properties") or {}), (
             f"{tool.name} 暴露了 db 参数 —— 模型给不出来"
@@ -77,3 +80,60 @@ def test_no_internal_helper_exposed(server_module):
 def test_unknown_tool_lists_available(server_module):
     out = _call(server_module, "no_such_tool", {})
     assert "[E_TOOL]" in out and "compaction_grep" in out, out[:200]
+
+
+def test_first_call_education_does_not_execute_then_second_runs():
+    """PTC 用法教育（2026-12-25）：参数合法也先回用法卡、不执行；第二次才跑。"""
+    from melquiades.strict_server import StrictServer
+
+    srv = StrictServer("edu-test", educate_first_call=True)
+    calls: list[str] = []
+
+    @srv.tool(description="demo(a: str) → 演示工具")
+    def demo(a: str) -> str:
+        calls.append(a)
+        return "done"
+
+    first = asyncio.run(srv.call_tool("demo", {"a": "x"}))[0].text
+    assert "首次调用" in first and "用法:" in first
+    assert calls == [], "首次调用只教育、不得执行"
+    second = asyncio.run(srv.call_tool("demo", {"a": "x"}))[0].text
+    assert second == "done" and calls == ["x"]
+
+
+def test_strict_args_unknown_and_type_errors_still_return_cards():
+    from melquiades.strict_server import StrictServer
+
+    srv = StrictServer("strict-test", educate_first_call=False)
+
+    @srv.tool(description="demo(a: str) → 演示工具")
+    def demo(a: str) -> str:
+        return "ok"
+
+    out = asyncio.run(srv.call_tool("demo", {"a": "x", "bogus": 1}))[0].text
+    assert "[E_ARGS]" in out and "bogus" in out
+    out = asyncio.run(srv.call_tool("demo", {"a": 1}))[0].text
+    assert "[E_ARGS]" in out and "参数类型不对" in out
+
+
+def test_usage_cards_are_mcp_tool_errors():
+    """SEP-1303（2026-12-25）：用法卡 / 首次调用教育必须以 isError=true 返回。"""
+    from melquiades.strict_server import StrictServer
+
+    srv = StrictServer("iserr-test", educate_first_call=True)
+
+    @srv.tool(description="demo(a: str) → 演示工具")
+    def demo(a: str) -> str:
+        return "ok"
+
+    unknown = asyncio.run(srv.call_tool_result("no_such", {}))
+    assert unknown.is_error is True and "[E_TOOL]" in unknown.content[0].text
+
+    edu = asyncio.run(srv.call_tool_result("demo", {"a": "x"}))
+    assert edu.is_error is True and "首次调用" in edu.content[0].text
+
+    bad = asyncio.run(srv.call_tool_result("demo", {"a": 1}))
+    assert bad.is_error is True and "参数类型不对" in bad.content[0].text
+
+    ok = asyncio.run(srv.call_tool_result("demo", {"a": "x"}))
+    assert ok.is_error is False and ok.content[0].text == "ok"
